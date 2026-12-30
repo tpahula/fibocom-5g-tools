@@ -124,4 +124,22 @@ function M.set_option(config, section, option, value)
     return true
 end
 
+--- List all named sections of a given type in a UCI config, in file order.
+-- @param config UCI config name (e.g. "fibocom")
+-- @param section_type Section type (e.g. "modem")
+-- @return Array of section names (empty table if UCI unavailable or none found)
+function M.list_sections(config, section_type)
+    local c = _cursor()
+    if not c then return {} end
+    local names = {}
+    pcall(function()
+        c:foreach(config, section_type, function(s)
+            if s[".name"] then
+                table.insert(names, s[".name"])
+            end
+        end)
+    end)
+    return names
+end
+
 return M

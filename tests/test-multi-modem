@@ -1,0 +1,108 @@
+#!/usr/bin/env lua
+-- Test suite for multi-modem support (per-device locks, caches, state paths, and dual MBIM runners)
+
+package.path = "lua/?.lua;lua/?/init.lua;/usr/lib/lua/?.lua;/usr/lib/lua/?/init.lua;" .. package.path
+
+local fibocom = require("fibocom")
+local Modem = require("fibocom.modem")
+
+local passed = 0
+local failed = 0
+
+local function test(name, condition, msg)
+    if condition then
+        passed = passed + 1
+        print("  [OK] " .. name)
+    else
+        failed = failed + 1
+        print("  [FAIL] " .. name .. (msg and (": " .. msg) or ""))
+    end
+end
+
+print("=== Testing Multi-Modem Support ===")
+
+print("\nTest 1: Per-device lockfile & cache directory isolation")
+local lock0 = Modem.lock_path_for("/dev/wwan0mbim0")
+local lock1 = Modem.lock_path_for("/dev/cdc-wdm0")
+test("distinct lock paths", lock0 ~= lock1)
+test("lock0 contains device id", lock0:find("wwan0mbim0", 1, true) ~= nil)
+test("lock1 contains device id", lock1:find("cdc-wdm0", 1, true) ~= nil)
+
+local cache0 = Modem.cache_dir_for("/dev/wwan0mbim0")
+local cache1 = Modem.cache_dir_for("/dev/cdc-wdm0")
+test("distinct cache dirs", cache0 ~= cache1)
+
+print("\nTest 2: Per-modem state & fail-marker paths")
+test("default modem keeps legacy watchdog state path",
+     fibocom.watchdog_state_path("modem") == "/var/run/5g-watchdog.state")
+test("second modem gets dedicated watchdog state path",
+     fibocom.watchdog_state_path("modem1") == "/var/run/5g-watchdog-modem1.state")
+test("default modem keeps legacy fail marker path",
+     fibocom.cell_lock_fail_marker("modem") == "/etc/5g-cell-lock.failed")
+test("second modem gets dedicated fail marker path",
+     fibocom.cell_lock_fail_marker("modem1") == "/etc/5g-cell-lock-modem1.failed")
+
+print("\nTest 3: Two simultaneous MBIM modems operate independently without lock/cache collision")
+local tmp_tag = tostring(os.time())
+local tmp_lock0 = "/tmp/fibocom-test-mm0-" .. tmp_tag .. ".lock"
+local tmp_lock1 = "/tmp/fibocom-test-mm1-" .. tmp_tag .. ".lock"
+local tmp_cache0 = "/tmp/fibocom-test-cache0-" .. tmp_tag
+local tmp_cache1 = "/tmp/fibocom-test-cache1-" .. tmp_tag
+
+local function make_runner(op, mcc, mnc, lte_band_code, nr_band_code)
+    return function(cmdline)
+        local at = cmdline:match("--fibocom%-set%-at%-command='([^']+)'")
+        if at == "ATI" then
+            return "Manufacturer: Fibocom\r\nModel: FM350-GL\r\nRevision: 81600.0\r\nOK\r\n", 0
+        elseif at == "AT+CGSN" then
+            return "86730600000000" .. (mnc == "05" and "1" or "2") .. "\r\nOK\r\n", 0
+        elseif at == "AT+COPS?" then
+            return string.format('+COPS: 0,0,"%s",13\r\nOK\r\n', op), 0
+        elseif at == "AT+GTCCINFO?" then
+            return string.format("+GTCCINFO:\r\n1,4,%s,%s,1A2B,0123456,1300,358,%s,100,15,50,48,16\r\n1,9,%s,%s,1A2B,0000000,641760,940,%s,450,18,255,75,65\r\nOK\r\n",
+                mcc, mnc, lte_band_code, mcc, mnc, nr_band_code), 0
+        elseif at == "AT+CESQ" then
+            return "+CESQ: 99,99,255,255,16,48,65,75,77\r\nOK\r\n", 0
+        elseif at == "AT+GTCAINFO?" then
+            return string.format("+GTCAINFO: PCC:%s,940,641760,450,2,1,1,3,19,-1,-80\r\n+GTCAINFO: PCC:%s,358,1300,100,2,1,1,4\r\nOK\r\n",
+                nr_band_code, lte_band_code), 0
+        end
+        return "OK\r\n", 0
+    end
+end
+
+local m0 = Modem.new("/dev/wwan0mbim0", 5, 1000, 15, 15, {
+    transport = "mbim",
+    runner = make_runner("Elisa", "244", "05", "103", "5078"),
+    lock_path = tmp_lock0,
+    cache_dir = tmp_cache0,
+})
+local m1 = Modem.new("/dev/cdc-wdm0", 5, 1000, 15, 15, {
+    transport = "mbim",
+    runner = make_runner("DNA", "244", "12", "107", "5028"),
+    lock_path = tmp_lock1,
+    cache_dir = tmp_cache1,
+})
+
+-- Open BOTH at the same time: must NOT deadlock or block each other
+local ok0, err0 = m0:open()
+local ok1, err1 = m1:open()
+test("modem0 opened", ok0 == true, tostring(err0))
+test("modem1 opened concurrently while modem0 holds its lock", ok1 == true, tostring(err1))
+
+local st0 = m0:get_status()
+local st1 = m1:get_status()
+test("modem0 operator is Elisa (24405)", st0.operator.operator == "Elisa" and st0.operator.mcc_mnc == "24405")
+test("modem1 operator is DNA (24412)", st1.operator.operator == "DNA" and st1.operator.mcc_mnc == "24412")
+test("modem0 LTE B3 / NR n78", st0.serving.lte.band == 3 and st0.serving.nr5g.band == 78)
+test("modem1 LTE B7 / NR n28", st1.serving.lte.band == 7 and st1.serving.nr5g.band == 28)
+
+m0:close()
+m1:close()
+
+os.remove(tmp_lock0)
+os.remove(tmp_lock1)
+os.execute("rm -rf " .. tmp_cache0 .. " " .. tmp_cache1)
+
+print(string.format("\n=== Results ===\nPassed: %d, Failed: %d", passed, failed))
+os.exit(failed > 0 and 1 or 0)

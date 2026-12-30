@@ -12,8 +12,25 @@ package.path = "/usr/lib/lua/?.lua;/usr/lib/lua/?/init.lua;" .. package.path
 
 local deps = require("fibocom.deps")
 local fibocom_uci = require("fibocom.uci")
+
+local selected_modem = nil
 do
-    local transport = fibocom_uci.get_string("fibocom", "modem", "transport", "mbim")
+    local i = 1
+    while i <= #arg do
+        local a = arg[i]
+        if a == "--modem" or a == "-m" then
+            i = i + 1
+            selected_modem = arg[i]
+        elseif a:match("^--modem=") then
+            selected_modem = a:match("^--modem=(.+)$")
+        end
+        i = i + 1
+    end
+end
+
+do
+    local sec = selected_modem or (fibocom_uci.list_sections("fibocom", "modem")[1]) or "modem"
+    local transport = fibocom_uci.get_string("fibocom", sec, "transport", "mbim")
     local ok, err = deps.require_for("lock", transport)
     if not ok then
         io.stderr:write(err .. "\n")
@@ -27,16 +44,20 @@ local guard = require("fibocom.lock_guard")
 local bands = require("fibocom.bands")
 local jsonc = require("luci.jsonc")
 
+local MODEM_SECTION = selected_modem or fibocom.default_modem()
+local MM_TARGET = fibocom_uci.get_string("fibocom", MODEM_SECTION, "mm_modem", "any")
+
 --- Log to syslog. A rollback happens unattended, often at boot, and has
 --- to leave a trace someone can find afterwards.
 local function log(fmt, ...)
     local msg = string.format(fmt, ...)
-    local p = io.popen("logger -t 5g-lock", "w")
+    local tag = (MODEM_SECTION == "modem") and "5g-lock" or ("5g-lock-" .. MODEM_SECTION)
+    local p = io.popen("logger -t " .. tag, "w")
     if p then p:write(msg); p:close() end
     print(msg)
 end
 
-local FAIL_MARKER = "/etc/5g-cell-lock.failed"
+local FAIL_MARKER = fibocom.cell_lock_fail_marker(MODEM_SECTION)
 
 local function read_fail_marker()
     local f = io.open(FAIL_MARKER, "r")
@@ -112,11 +133,12 @@ local function verify_or_rollback(verify_seconds, iface, sig, locks, clear)
 end
 
 local function print_usage()
-    print("Usage: 5g-lock [OPTION]...")
+    print("Usage: 5g-lock [-m|--modem NAME] [OPTION]...")
     print("")
     print("Lock a Fibocom FM350-GL modem to the bands and LTE cell configured in UCI.")
     print("")
     print("Options:")
+    print("  -m, --modem NAME   Select UCI modem section (default: first configured)")
     print("  --apply            Apply bands and cell lock from UCI")
     print("  --reset            Allow every band and clear the cell lock on the")
     print("                     modem (UCI is untouched: the next boot re-applies it)")
@@ -125,18 +147,10 @@ local function print_usage()
     print("  --wait=SECS        Wait SECS seconds before applying (with --apply)")
     print("  --verify           After applying, wait for service and clear the")
     print("                     cell lock if none appears (with --apply).")
-    print("                     Window: fibocom.modem.lock_verify_seconds.")
+    print("                     Window: fibocom.<modem>.lock_verify_seconds.")
     print("  --help             Show this help")
     print("")
     print("With no options, shows the configured locks and the modem's.")
-    print("")
-    print("UCI configuration (in /etc/config/fibocom):")
-    print("  config modem 'modem'")
-    print("    list lte_bands '1'")
-    print("    list lte_bands '3'")
-    print("    list nr5g_bands '78'")
-    print("    list lte_cells '1300,358'           # earfcn,pci (max 1 on FM350-GL)")
-    print("    option cell_lock_operator '24405'   # MCC+MNC")
 end
 
 -- ---------------------------------------------------------------------
@@ -148,7 +162,7 @@ local function shell_quote(s)
 end
 
 local function mm_bands()
-    local out, code = utils.run("mmcli -m any -J")
+    local out, code = utils.run("mmcli -m " .. shell_quote(MM_TARGET) .. " -J")
     if code ~= 0 then
         return nil, nil, "mmcli: " .. out:gsub("%s+$", "")
     end
@@ -162,7 +176,7 @@ local function mm_bands()
 end
 
 local function sim_operator()
-    local out, code = utils.run("mmcli -m any -J")
+    local out, code = utils.run("mmcli -m " .. shell_quote(MM_TARGET) .. " -J")
     if code ~= 0 then return nil end
     local parsed = jsonc.parse(out)
     local sim = type(parsed) == "table" and parsed.modem and parsed.modem.generic
@@ -207,7 +221,8 @@ local function apply_bands(lte, nr, config)
             if bands.same(target, current) then
                 return true, false
             end
-            local out, code = utils.run("mmcli -m any --set-current-bands="
+            local out, code = utils.run("mmcli -m " .. shell_quote(MM_TARGET)
+                                  .. " --set-current-bands="
                                   .. shell_quote(bands.mm_arg(target)))
             if code == 0 then
                 return true, true
@@ -297,13 +312,14 @@ local function print_cell_lock_status(modem)
 end
 
 local function print_config(config)
-    print("Configured (UCI):")
+    print(string.format("Configured (UCI section '%s'):", config.name))
+    print("  Device: " .. tostring(config.device) .. " (" .. tostring(config.transport) .. ")")
     print("  LTE bands: " .. band_label(config.lte_bands, "B"))
     print("  5G NR bands: " .. band_label(config.nr5g_bands, "n"))
     print("  LTE cells: " .. (config.lte_cells and #config.lte_cells > 0
                               and format_lte_cells(config.lte_cells) or "none"))
     print("  Cell lock operator: " .. fibocom_uci.get_string(
-        "fibocom", "modem", "cell_lock_operator",
+        "fibocom", config.name, "cell_lock_operator",
         "any (the first verified apply records it)"))
 end
 
@@ -359,7 +375,7 @@ local function apply_cells(modem, kind, wanted)
 end
 
 local function mm_state()
-    local out, code = utils.run("mmcli -m any -J")
+    local out, code = utils.run("mmcli -m " .. shell_quote(MM_TARGET) .. " -J")
     if code ~= 0 then return nil end
     local parsed = jsonc.parse(out)
     return type(parsed) == "table" and parsed.modem and parsed.modem.generic
@@ -375,29 +391,37 @@ local wait_seconds = 0
 local verify = false
 local set_lte, set_nr
 
-for i = 1, #arg do
-    local a = arg[i]
-    if a == "--apply" then
-        action = "apply"
-    elseif a == "--reset" then
-        action = "reset"
-    elseif a:match("^--lte%-bands=") then
-        action = "set-bands"
-        set_lte = a:match("^--lte%-bands=(.*)$")
-    elseif a:match("^--nr%-bands=") then
-        action = "set-bands"
-        set_nr = a:match("^--nr%-bands=(.*)$")
-    elseif a:match("^--wait=") then
-        wait_seconds = tonumber(a:match("^--wait=(%d+)")) or 0
-    elseif a == "--verify" then
-        verify = true
-    elseif a == "--help" or a == "-h" then
-        print_usage()
-        os.exit(0)
-    else
-        io.stderr:write("Unknown option: " .. a .. "\n")
-        print_usage()
-        os.exit(1)
+do
+    local i = 1
+    while i <= #arg do
+        local a = arg[i]
+        if a == "--apply" then
+            action = "apply"
+        elseif a == "--reset" then
+            action = "reset"
+        elseif a == "--modem" or a == "-m" then
+            i = i + 1  -- already parsed above
+        elseif a:match("^--modem=") then
+            -- already parsed above
+        elseif a:match("^--lte%-bands=") then
+            action = "set-bands"
+            set_lte = a:match("^--lte%-bands=(.*)$")
+        elseif a:match("^--nr%-bands=") then
+            action = "set-bands"
+            set_nr = a:match("^--nr%-bands=(.*)$")
+        elseif a:match("^--wait=") then
+            wait_seconds = tonumber(a:match("^--wait=(%d+)")) or 0
+        elseif a == "--verify" then
+            verify = true
+        elseif a == "--help" or a == "-h" then
+            print_usage()
+            os.exit(0)
+        else
+            io.stderr:write("Unknown option: " .. a .. "\n")
+            print_usage()
+            os.exit(1)
+        end
+        i = i + 1
     end
 end
 
@@ -406,7 +430,7 @@ local function die(msg)
     os.exit(1)
 end
 
-local config = fibocom.load_config()
+local config = fibocom.load_config(MODEM_SECTION)
 
 if action == "set-bands" then
     local lte, nr = config.lte_bands, config.nr5g_bands
@@ -427,11 +451,11 @@ if action == "set-bands" then
     local applied, changed = apply_bands(lte, nr, config)
     if not applied then die(changed) end
     if set_lte then
-        ok, err = fibocom_uci.set_list("fibocom", "modem", "lte_bands", lte)
+        ok, err = fibocom_uci.set_list("fibocom", config.name, "lte_bands", lte)
         if not ok then die("bands set, but UCI not updated: " .. err) end
     end
     if set_nr then
-        ok, err = fibocom_uci.set_list("fibocom", "modem", "nr5g_bands", nr)
+        ok, err = fibocom_uci.set_list("fibocom", config.name, "nr5g_bands", nr)
         if not ok then die("bands set, but UCI not updated: " .. err) end
     end
     log("bands %s: LTE %s, 5G NR %s", changed and "set" or "unchanged",
@@ -442,7 +466,7 @@ end
 if action == "apply" and wait_seconds > 0 then
     print(string.format("Waiting for %d seconds...", wait_seconds))
     utils.sleep(wait_seconds)
-    config = fibocom.load_config()
+    config = fibocom.load_config(MODEM_SECTION)
 end
 
 if action == "apply" then
@@ -451,7 +475,7 @@ if action == "apply" then
 end
 
 local lock_ceiling = fibocom_uci.get_number(
-    "fibocom", "modem", "lock_max_hold_seconds", 15)
+    "fibocom", config.name, "lock_max_hold_seconds", 15)
 local AT_HOLD_SECONDS = 60
 local function open_at()
     local m = fibocom.modem.new(config.device, config.timeout,
@@ -496,7 +520,7 @@ if action == "reset" then
 end
 
 if action == "apply" then
-    print("Applying bands and LTE cell lock from UCI...")
+    print(string.format("Applying bands and LTE cell lock from UCI (%s)...", config.name))
     local ok, changed = apply_bands(config.lte_bands, config.nr5g_bands, config)
     local band_text = string.format("LTE %s, 5G NR %s",
         band_label(config.lte_bands, "B"), band_label(config.nr5g_bands, "n"))
@@ -517,7 +541,7 @@ if action == "apply" then
     local lte_cells = config.lte_cells or {}
     local operator, binding, bound
     if #lte_cells > 0 then
-        bound = fibocom_uci.get_string("fibocom", "modem", "cell_lock_operator", nil)
+        bound = fibocom_uci.get_string("fibocom", config.name, "cell_lock_operator", nil)
         operator = sim_operator()
         binding = guard.cell_lock_for_sim(bound, operator)
         if binding == "unknown" then
@@ -536,8 +560,8 @@ if action == "apply" then
             and guard.should_skip_boot_apply(read_fail_marker(), sig) then
         log("NOT applying the cell lock: on operator %s this list left the "
             .. "modem with no service before (see %s). Edit "
-            .. "fibocom.modem.lte_cells to try again",
-            operator or "unknown", FAIL_MARKER)
+            .. "fibocom.%s.lte_cells to try again",
+            operator or "unknown", FAIL_MARKER, config.name)
         os.exit(0)
     end
 
@@ -554,9 +578,8 @@ if action == "apply" then
     })
     if verify and #guarded > 0 then
         local verify_seconds = fibocom_uci.get_number(
-            "fibocom", "modem", "lock_verify_seconds", 120)
-        local iface = fibocom_uci.get_string(
-            "fibocom", "watchdog", "bearer_iface", "wwan")
+            "fibocom", config.name, "lock_verify_seconds", 120)
+        local iface = config.bearer_iface or "wwan"
         print("")
         local verified = verify_or_rollback(verify_seconds, iface, sig, guarded,
             function()
@@ -565,15 +588,15 @@ if action == "apply" then
         if verified and binding == "unbound" then
             if not operator then
                 log("the SIM's operator cannot be read: the cell lock is not "
-                    .. "bound to an operator; set fibocom.modem.cell_lock_operator "
-                    .. "(MCC+MNC) by hand")
+                    .. "bound to an operator; set fibocom.%s.cell_lock_operator "
+                    .. "(MCC+MNC) by hand", config.name)
             else
                 local uok, uerr = fibocom_uci.set_option(
-                    "fibocom", "modem", "cell_lock_operator", operator)
+                    "fibocom", config.name, "cell_lock_operator", operator)
                 if uok then
                     log("cell lock verified on operator %s: recorded in "
-                        .. "fibocom.modem.cell_lock_operator, a SIM on another "
-                        .. "operator will not get it", operator)
+                        .. "fibocom.%s.cell_lock_operator, a SIM on another "
+                        .. "operator will not get it", operator, config.name)
                 else
                     log("cell lock verified on operator %s, but not recorded "
                         .. "in UCI: %s", operator, tostring(uerr))

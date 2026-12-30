@@ -94,8 +94,28 @@ local function summarize_status(status)
         ca.scc and #ca.scc or 0)
 end
 
+local modem_name = nil
+do
+    local i = 1
+    while i <= #arg do
+        local a = arg[i]
+        if a == "--modem" or a == "-m" then
+            i = i + 1
+            modem_name = arg[i]
+        elseif a:match("^--modem=") then
+            modem_name = a:match("^--modem=(.+)$")
+        end
+        i = i + 1
+    end
+end
+
+local cfg = fibocom.load_config(modem_name)
+if cfg.led_prefix and cfg.led_prefix ~= "" then
+    LED_PREFIX = cfg.led_prefix
+end
+
 local function read_rsrp()
-    local m = fibocom.create_modem()
+    local m = fibocom.create_modem(cfg.name)
     local ok, status = pcall(function() return m:get_signal_status() end)
     pcall(function() m:close() end)
 
@@ -120,10 +140,9 @@ local function read_rsrp()
 end
 
 local interval = fibocom.uci.get_number("fibocom", "led_bars", "interval", 10)
-local cfg = fibocom.load_config()
 
-log("starting: device=%s transport=%s interval=%ds thresholds=[%s] dBm",
-    cfg.device, cfg.transport, interval, table.concat(THRESHOLDS, ","))
+log("starting: modem=%s device=%s transport=%s interval=%ds thresholds=[%s] dBm",
+    cfg.name, cfg.device, cfg.transport, interval, table.concat(THRESHOLDS, ","))
 
 set_trigger_none()
 apply_bars(0)

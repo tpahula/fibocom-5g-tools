@@ -24,8 +24,8 @@ local DEFAULT_TIMEOUT = 5   -- seconds
 local COMMAND_DELAY = 0.1   -- seconds between serial commands
 local LOCK_WAIT_MS_DEFAULT = 2000
 
--- Shared read cache (same design as quectel-5g-tools to eliminate poll contention)
-local CACHE_DIR = "/var/run/fibocom-at-cache"
+-- Shared read cache (per-device subdirectory so multiple modems never collide)
+local CACHE_BASE_DIR = "/var/run/fibocom-at-cache"
 local CACHE_TTL_DEFAULT = 5
 
 -- Only read-only queries are shareable. Anything that sets state must
@@ -45,16 +45,30 @@ local CACHEABLE = {
     ["AT+GTSENRDTEMP=0"] = true,
 }
 
+local function sanitize_id(s)
+    return (tostring(s or "default"):gsub("[^%w%-_]", "_"))
+end
+
+--- Per-device lockfile path so two modems never contend on one lock.
+function M.lock_path_for(device)
+    return "/var/lock/fibocom-modem-" .. sanitize_id(device) .. ".lock"
+end
+
+--- Per-device cache directory so two modems never share cached AT replies.
+function M.cache_dir_for(device)
+    return CACHE_BASE_DIR .. "/" .. sanitize_id(device)
+end
+
 local function is_cacheable(cmd)
     return CACHEABLE[cmd] == true
 end
 
-local function cache_path(cmd)
-    return CACHE_DIR .. "/" .. cmd:gsub("[^%w]", "_")
+local function cache_path(cache_dir, cmd)
+    return cache_dir .. "/" .. cmd:gsub("[^%w]", "_")
 end
 
-local function cache_get(cmd, ttl)
-    local f = io.open(cache_path(cmd), "r")
+local function cache_get(cache_dir, cmd, ttl)
+    local f = io.open(cache_path(cache_dir, cmd), "r")
     if not f then return nil end
     local ts = tonumber(f:read("*l") or "")
     local body = f:read("*a")
@@ -64,9 +78,10 @@ local function cache_get(cmd, ttl)
     return body
 end
 
-local function cache_put(cmd, response)
-    posix.mkdir(CACHE_DIR)  -- ignore error if exists
-    local path = cache_path(cmd)
+local function cache_put(cache_dir, cmd, response)
+    posix.mkdir(CACHE_BASE_DIR)  -- ignore error if exists
+    posix.mkdir(cache_dir)       -- ignore error if exists
+    local path = cache_path(cache_dir, cmd)
     local tmp = path .. ".tmp"
     local f = io.open(tmp, "w")
     if not f then return end
@@ -75,13 +90,13 @@ local function cache_put(cmd, response)
     os.rename(tmp, path)
 end
 
-local function cache_invalidate()
+local function cache_invalidate(cache_dir)
     if type(posix.dir) ~= "function" then return end
-    local ok, names = pcall(posix.dir, CACHE_DIR)
+    local ok, names = pcall(posix.dir, cache_dir)
     if not ok or type(names) ~= "table" then return end
     for _, name in ipairs(names) do
         if name ~= "." and name ~= ".." then
-            os.remove(CACHE_DIR .. "/" .. name)
+            os.remove(cache_dir .. "/" .. name)
         end
     end
 end
@@ -104,10 +119,10 @@ end
 --- Create a new modem instance
 -- @param device MBIM device (/dev/wwan0mbim0, /dev/cdc-wdm0) or serial port (/dev/wwan0at0, /dev/ttyUSB4)
 -- @param timeout Read timeout in seconds (default: 5)
--- @param lock_wait_ms Optional max wait for /var/lock/fibocom-modem.lock
+-- @param lock_wait_ms Optional max wait for the per-device lockfile
 -- @param cache_ttl Optional seconds a read-only AT reply may be shared (0 = bypass)
 -- @param lock_max_hold_seconds Optional hold declared when acquiring the lock
--- @param opts Optional table: { transport = "mbim"|"serial", mbim_proxy = true|false, runner = fn }
+-- @param opts Optional table: { transport = "mbim"|"serial", mbim_proxy = true|false, runner = fn, lock_path = str, cache_dir = str }
 -- @return Modem instance
 function M.new(device, timeout, lock_wait_ms, cache_ttl, lock_max_hold_seconds, opts)
     opts = opts or {}
@@ -124,19 +139,22 @@ function M.new(device, timeout, lock_wait_ms, cache_ttl, lock_max_hold_seconds, 
         self.mbim_proxy = opts.mbim_proxy
     end
     self.runner = opts.runner or utils.run
+    self.lock_path = opts.lock_path or M.lock_path_for(self.device)
+    self.cache_dir = opts.cache_dir or M.cache_dir_for(self.device)
     self.fd = nil
     self.opened = false
     self.has_lock = false
     return self
 end
 
---- Open the modem transport (acquires lock; opens fd for serial transport).
+--- Open the modem transport (acquires per-device lock; opens fd for serial transport).
 -- @return true on success, nil + error on failure
 function M:open()
     if self.opened then return true end
 
-    -- Acquire shared lock so concurrent consumers don't collide
+    -- Acquire per-device lock so concurrent consumers on the same modem don't collide
     local ok, lock_err = lock.acquire({
+        path = self.lock_path,
         wait_ms = self.lock_wait_ms,
         max_hold_seconds = self.lock_max_hold_seconds,
     })
@@ -150,7 +168,7 @@ function M:open()
         if self.runner == utils.run then
             local f, err = io.open(self.device, "r")
             if not f then
-                lock.release()
+                lock.release(self.lock_path)
                 self.has_lock = false
                 return nil, "MBIM device " .. self.device .. " not accessible: " .. tostring(err or "not found")
             end
@@ -163,7 +181,7 @@ function M:open()
     -- Serial AT transport
     local fd, err = posix.open(self.device, posix.O_RDWR + posix.O_NOCTTY + posix.O_NONBLOCK)
     if not fd then
-        lock.release()
+        lock.release(self.lock_path)
         self.has_lock = false
         return nil, "Failed to open " .. self.device .. ": " .. (err or "unknown error")
     end
@@ -193,7 +211,7 @@ function M:close()
     end
     self.opened = false
     if self.has_lock then
-        lock.release()
+        lock.release(self.lock_path)
         self.has_lock = false
     end
 end
@@ -263,7 +281,7 @@ end
 function M:send(command)
     local cacheable = self.cache_ttl > 0 and is_cacheable(command)
     if cacheable then
-        local hit = cache_get(command, self.cache_ttl)
+        local hit = cache_get(self.cache_dir, command, self.cache_ttl)
         if hit then return hit end
     end
 
@@ -281,9 +299,9 @@ function M:send(command)
     if not full then return nil, err end
 
     if cacheable then
-        cache_put(command, full)
+        cache_put(self.cache_dir, command, full)
     else
-        cache_invalidate()
+        cache_invalidate(self.cache_dir)
     end
 
     return full

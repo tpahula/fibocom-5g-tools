@@ -1,5 +1,5 @@
 #!/usr/bin/env lua
--- 5g-info: CLI tool for displaying Fibocom FM350-GL modem information
+-- 5g-info: CLI tool for displaying Fibocom FM350-GL modem information (multi-modem)
 
 package.path = "/usr/lib/lua/?.lua;/usr/lib/lua/?/init.lua;" .. package.path
 
@@ -9,16 +9,22 @@ local fibocom_uci = require("fibocom.uci")
 local output_json = false
 local section = "all"
 local check_deps_only = false
+local modem_name = nil
+local show_all = false
+local list_modems = false
 
 local function print_usage()
     print("Usage: 5g-info [OPTIONS]")
     print("")
     print("Options:")
-    print("  --json        Output as JSON")
-    print("  --no-color    Disable colored output")
-    print("  --section X   Show only section (device, network, serving, ca, neighbours)")
-    print("  --check-deps  Verify runtime dependencies and exit")
-    print("  --help        Show this help")
+    print("  -m, --modem NAME  Select UCI modem section (default: first configured)")
+    print("  --all             Show status for all configured modems")
+    print("  --list-modems     List configured UCI modem sections and exit")
+    print("  --json            Output as JSON")
+    print("  --no-color        Disable colored output")
+    print("  --section X       Show only section (device, network, serving, ca, neighbours)")
+    print("  --check-deps      Verify runtime dependencies and exit")
+    print("  --help            Show this help")
 end
 
 -- Parse arguments
@@ -32,6 +38,15 @@ while i <= #arg do
     elseif a == "--section" then
         i = i + 1
         section = arg[i] or "all"
+    elseif a == "--modem" or a == "-m" then
+        i = i + 1
+        modem_name = arg[i]
+    elseif a:match("^--modem=") then
+        modem_name = a:match("^--modem=(.+)$")
+    elseif a == "--all" then
+        show_all = true
+    elseif a == "--list-modems" then
+        list_modems = true
     elseif a == "--check-deps" then
         check_deps_only = true
     elseif a == "--help" or a == "-h" then
@@ -41,7 +56,23 @@ while i <= #arg do
     i = i + 1
 end
 
-local transport = fibocom_uci.get_string("fibocom", "modem", "transport", "mbim")
+local configured_modems = fibocom_uci.list_sections("fibocom", "modem")
+if #configured_modems == 0 then
+    configured_modems = { "modem" }
+end
+
+if list_modems then
+    for _, name in ipairs(configured_modems) do
+        local dev = fibocom_uci.get_string("fibocom", name, "device", "auto")
+        local tr = fibocom_uci.get_string("fibocom", name, "transport", "mbim")
+        print(string.format("%s\t%s\t%s", name, tr, dev))
+    end
+    os.exit(0)
+end
+
+local target_modems = show_all and configured_modems or { modem_name or configured_modems[1] }
+
+local transport = fibocom_uci.get_string("fibocom", target_modems[1], "transport", "mbim")
 if check_deps_only then
     local res = deps.check({ profile = "info", transport = transport })
     print(deps.format_report(res))
@@ -75,23 +106,6 @@ if posix_ok and posix.isatty then
     end
 end
 
--- Connect to modem
-local modem = fibocom.create_modem()
-local ok, status = pcall(function() return modem:get_status() end)
-
-if not ok or not status then
-    io.stderr:write("Error: Could not connect to modem\n")
-    io.stderr:write("Check that the FM350-GL is connected and " .. tostring(modem.device) .. " is accessible (" .. tostring(modem.transport) .. " transport)\n")
-    os.exit(1)
-end
-
-if output_json then
-    print(display.to_json(status))
-    modem:close()
-    os.exit(0)
-end
-
--- Display requested sections
 local sections
 if section == "all" then
     sections = {"device", "network", "serving", "ca", "neighbours"}
@@ -99,18 +113,60 @@ else
     sections = {section}
 end
 
-for _, s in ipairs(sections) do
-    if s == "device" then
-        display.print_device_info(status)
-    elseif s == "network" then
-        display.print_network_info(status)
-    elseif s == "serving" then
-        display.print_serving_cell(status)
-    elseif s == "ca" then
-        display.print_carrier_aggregation(status)
-    elseif s == "neighbours" then
-        display.print_neighbours(status, nil)
+local all_json = {}
+local any_ok = false
+
+for idx, name in ipairs(target_modems) do
+    local modem = fibocom.create_modem(name)
+    local ok, status = pcall(function() return modem:get_status() end)
+    modem:close()
+
+    if not ok or not status then
+        if #target_modems == 1 then
+            io.stderr:write("Error: Could not connect to modem '" .. name .. "'\n")
+            io.stderr:write("Check that the FM350-GL is connected and " .. tostring(modem.device) .. " is accessible (" .. tostring(modem.transport) .. " transport)\n")
+            os.exit(1)
+        else
+            io.stderr:write(string.format("Warning: modem '%s' (%s) unreachable\n", name, tostring(modem.device)))
+            all_json[name] = { error = "unreachable", device = modem.device }
+        end
+    else
+        any_ok = true
+        status.modem_name = name
+        status.device_path = modem.device
+        if output_json then
+            if #target_modems == 1 and not show_all then
+                print(display.to_json(status))
+                os.exit(0)
+            else
+                all_json[name] = status
+            end
+        else
+            if #target_modems > 1 then
+                if idx > 1 then print("\n" .. string.rep("=", 78)) end
+                print(string.format("%s=== Modem: %s (%s) ===%s",
+                    display.color(display.Colors.BOLD), name, modem.device,
+                    display.color(display.Colors.RESET)))
+            end
+            for _, s in ipairs(sections) do
+                if s == "device" then
+                    display.print_device_info(status)
+                elseif s == "network" then
+                    display.print_network_info(status)
+                elseif s == "serving" then
+                    display.print_serving_cell(status)
+                elseif s == "ca" then
+                    display.print_carrier_aggregation(status)
+                elseif s == "neighbours" then
+                    display.print_neighbours(status, nil)
+                end
+            end
+        end
     end
 end
 
-modem:close()
+if output_json then
+    print(display.to_json(all_json))
+end
+
+os.exit(any_ok and 0 or 1)

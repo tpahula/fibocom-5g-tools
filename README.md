@@ -59,6 +59,8 @@ config modem 'modem'
 	option transport 'mbim'          # 'mbim' (default) or 'serial'
 	option device 'auto'             # auto -> /dev/wwan0mbim0, then /dev/cdc-wdm0
 	option mbim_proxy '1'            # pass -p to mbimcli for ModemManager coexistence
+	option mm_modem 'any'            # ModemManager ID for mmcli -m <id> (e.g. '0', '1')
+	option bearer_iface 'wwan'       # netifd interface for this modem
 	option band_backend 'auto'       # 'auto' (mmcli + AT+GTACT fallback), 'mmcli', or 'at'
 	option timeout '5.0'
 	option refresh_interval '5.0'
@@ -67,6 +69,31 @@ config modem 'modem'
 	# list nr5g_bands '78'
 	# list lte_cells '1300,358'      # earfcn,pci (max 1 on FM350-GL)
 	# option cell_lock_operator '24405'
+```
+
+## Dual / Multi-Modem Support
+
+Add a second `config modem '<name>'` section in `/etc/config/fibocom`:
+
+```
+config modem 'modem1'
+	option transport 'mbim'
+	option device '/dev/cdc-wdm0'
+	option mbim_proxy '1'
+	option mm_modem '1'
+	option bearer_iface 'wwan1'
+```
+
+Each modem automatically gets its own lockfile (`/var/lock/fibocom-modem-<device>.lock`), AT cache directory, watchdog state file (`/var/run/5g-watchdog-<name>.state`), and `procd` daemon instances (`5g-watchdog`, `5g-cell-lock`). Prometheus collectors scrape all configured modems and tag every metric with `modem="<name>"`.
+
+```bash
+5g-info --all                     # Show all modems
+5g-info --all --json              # JSON map keyed by modem name
+5g-info --modem modem1            # Show second modem only
+5g-monitor -m modem1              # Live TUI for second modem
+5g-lock -m modem1 --apply         # Apply band/cell lock to second modem
+fibocom-at -m modem1 ATI          # Send AT command to second modem
+5g-check-deps --all               # Check dependencies for all modems
 ```
 
 ## OpenWrt Package Build

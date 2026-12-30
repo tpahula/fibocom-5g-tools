@@ -1,19 +1,15 @@
--- Prometheus collector for the 5g-watchdog daemon.
--- Install to /usr/lib/lua/prometheus-collectors/quectel-watchdog.lua
+-- Prometheus collector for 5g-watchdog daemons (multi-modem).
+-- Install to /usr/lib/lua/prometheus-collectors/fibocom-watchdog.lua
 --
--- Reads the key=value state file written atomically each tick by
--- /usr/bin/5g-watchdog. The collector is intentionally trivial: all
--- the logic lives in the daemon. If the file is missing (daemon not
--- running, or hasn't ticked yet) the scrape is a no-op so prom-node
--- doesn't blow up — the absence of `quectel_watchdog_*` series is
--- itself a useful alert signal.
+-- Reads the per-modem state file written atomically each tick by
+-- /usr/bin/5g-watchdog (--modem <name>) and tags every series with `modem="<name>"`.
 
 -- luacheck: globals metric
 
-local STATE_PATH = "/var/run/5g-watchdog.state"
+local fibocom = require("fibocom")
 
-local function read_state()
-    local f = io.open(STATE_PATH, "r")
+local function read_state(path)
+    local f = io.open(path, "r")
     if not f then return nil end
     local t = {}
     for line in f:lines() do
@@ -28,11 +24,6 @@ local function scrape()
     if not metric then
         error("No metric function available - check prometheus-node-exporter-lua installation")
     end
-
-    local s = read_state()
-    if not s then return end
-
-    local function num(key) return tonumber(s[key]) or 0 end
 
     local nr_attached       = metric("quectel_watchdog_nr_attached", "gauge")
     local nr_carriers       = metric("quectel_watchdog_nr_carriers", "gauge")
@@ -50,51 +41,44 @@ local function scrape()
     local alerted_detach    = metric("quectel_watchdog_alerted_detach_long", "gauge")
     local alerted_probe     = metric("quectel_watchdog_alerted_probe_fail", "gauge")
     local updated           = metric("quectel_watchdog_updated_timestamp_seconds", "gauge")
-    -- Probe health. Everything above describes the *modem*; these three
-    -- describe whether we could actually talk to it. When probe_ok is 0
-    -- the carrier gauges are the last known good values, deliberately
-    -- frozen rather than zeroed — so alert on probe_ok, and treat the
-    -- rest as stale until it comes back.
     local probe_ok          = metric("quectel_watchdog_probe_ok", "gauge")
     local probe_failing     = metric("quectel_watchdog_probe_failing_since_timestamp_seconds", "gauge")
     local last_good_probe   = metric("quectel_watchdog_last_good_probe_timestamp_seconds", "gauge")
-    -- Which LTE cell the modem is camped on, as an info-style series
-    -- (always 1, carrying the identity in labels). Whether an anchor
-    -- grants EN-DC is a property of the cell, so "when did the anchor
-    -- change" is the question that explains most NR losses — on
-    -- 2026-09-04 it had to be reconstructed by hand from per-band RSRP
-    -- series. anchor_spent marks an anchor whose recovery attempt has
-    -- already been made and failed, i.e. one we are deliberately not
-    -- bouncing the WAN for again.
     local anchor_info       = metric("quectel_watchdog_anchor_info", "gauge")
     local anchor_spent      = metric("quectel_watchdog_anchor_spent", "gauge")
 
-    nr_attached({}, num("nr_attached"))
-    nr_carriers({}, num("nr_carriers"))
-    lte_carriers({}, num("lte_carriers"))
-    nr_capable({}, num("nr_capable"))
-    connected({}, num("connected"))
-    consecutive({}, num("consecutive_degraded"))
-    cooldown_until({}, num("cooldown_until"))
-    last_action({}, num("last_action_ts"))
-    last_recovery({}, num("last_recovery_seconds"))
-    actions_total({ stage = "bearer_reconnect" }, num("actions_total_bearer_reconnect"))
-    consecutive_failed({}, num("consecutive_failed_actions"))
-    nr_detached_since({}, num("nr_detached_since"))
-    alerted_failed({}, num("alerted_failed"))
-    alerted_detach({}, num("alerted_detach_long"))
-    alerted_probe({}, num("alerted_probe_fail"))
-    updated({}, num("updated_ts"))
-    probe_ok({}, num("probe_ok"))
-    probe_failing({}, num("probe_failing_since"))
-    last_good_probe({}, num("last_good_probe_ts"))
+    for _, modem_name in ipairs(fibocom.list_modems()) do
+        local s = read_state(fibocom.watchdog_state_path(modem_name))
+        if s then
+            local function num(key) return tonumber(s[key]) or 0 end
+            local lbl = { modem = modem_name }
 
-    -- Only emitted while there is a serving cell: an absent series is
-    -- honest about "no anchor", where a zero would read as one.
-    local anchor = s["anchor"]
-    if anchor and anchor ~= "" then
-        anchor_info({ anchor = anchor, label = s["anchor_label"] or "" }, 1)
-        anchor_spent({}, (s["failed_anchor"] == anchor) and 1 or 0)
+            nr_attached(lbl, num("nr_attached"))
+            nr_carriers(lbl, num("nr_carriers"))
+            lte_carriers(lbl, num("lte_carriers"))
+            nr_capable(lbl, num("nr_capable"))
+            connected(lbl, num("connected"))
+            consecutive(lbl, num("consecutive_degraded"))
+            cooldown_until(lbl, num("cooldown_until"))
+            last_action(lbl, num("last_action_ts"))
+            last_recovery(lbl, num("last_recovery_seconds"))
+            actions_total({ modem = modem_name, stage = "bearer_reconnect" }, num("actions_total_bearer_reconnect"))
+            consecutive_failed(lbl, num("consecutive_failed_actions"))
+            nr_detached_since(lbl, num("nr_detached_since"))
+            alerted_failed(lbl, num("alerted_failed"))
+            alerted_detach(lbl, num("alerted_detach_long"))
+            alerted_probe(lbl, num("alerted_probe_fail"))
+            updated(lbl, num("updated_ts"))
+            probe_ok(lbl, num("probe_ok"))
+            probe_failing(lbl, num("probe_failing_since"))
+            last_good_probe(lbl, num("last_good_probe_ts"))
+
+            local anchor = s["anchor"]
+            if anchor and anchor ~= "" then
+                anchor_info({ modem = modem_name, anchor = anchor, label = s["anchor_label"] or "" }, 1)
+                anchor_spent(lbl, (s["failed_anchor"] == anchor) and 1 or 0)
+            end
+        end
     end
 end
 

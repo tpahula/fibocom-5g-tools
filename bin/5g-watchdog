@@ -90,8 +90,25 @@ package.path = "/usr/lib/lua/?.lua;/usr/lib/lua/?/init.lua;" .. package.path
 
 local deps = require("fibocom.deps")
 local fibocom_uci = require("fibocom.uci")
+
+local selected_modem = nil
 do
-    local transport = fibocom_uci.get_string("fibocom", "modem", "transport", "mbim")
+    local i = 1
+    while i <= #arg do
+        local a = arg[i]
+        if a == "--modem" or a == "-m" then
+            i = i + 1
+            selected_modem = arg[i]
+        elseif a:match("^--modem=") then
+            selected_modem = a:match("^--modem=(.+)$")
+        end
+        i = i + 1
+    end
+end
+
+do
+    local sec = selected_modem or (fibocom_uci.list_sections("fibocom", "modem")[1]) or "modem"
+    local transport = fibocom_uci.get_string("fibocom", sec, "transport", "mbim")
     local ok, err = deps.require_for("watchdog", transport)
     if not ok then
         io.stderr:write("5g-watchdog: " .. err .. "\n")
@@ -106,36 +123,27 @@ local policy = require("fibocom.watchdog_policy")
 local bearer = require("fibocom.bearer")
 local jsonc = require("luci.jsonc")
 
-local MODEM_CFG = fibocom.load_config()
+local MODEM_CFG = fibocom.load_config(selected_modem)
+local MODEM_NAME = MODEM_CFG.name
 local AT_DEVICE = MODEM_CFG.device
 local AT_TRANSPORT = MODEM_CFG.transport
 local AT_MBIM_PROXY = MODEM_CFG.mbim_proxy
 local AT_TIMEOUT = MODEM_CFG.timeout or 5  -- seconds, AT response timeout
 
--- The 5g-* helpers and the watchdog share the modem lock via
--- /var/lock/fibocom-modem.lock, and of all of them the watchdog is the
--- one that must never lose.
+-- Each modem has its own lockfile (/var/lock/fibocom-modem-<device>.lock)
+-- and its own watchdog state file (/var/run/5g-watchdog[-<name>].state).
 local AT_LOCK_MAX_HOLD_SECONDS =
-    fibocom_uci.get_number("fibocom", "modem", "lock_max_hold_seconds", 15)
+    fibocom_uci.get_number("fibocom", MODEM_NAME, "lock_max_hold_seconds", 15)
 local AT_LOCK_WAIT_MS = (AT_LOCK_MAX_HOLD_SECONDS + 5) * 1000
 
-local STATE_PATH = "/var/run/5g-watchdog.state"
-local RECOVERY_POLL_INTERVAL = 3   -- seconds between mmcli polls while waiting for NR
--- RECOVERY_MAX_WAIT is read from UCI (recovery_wait_seconds, default
--- 180s). 60s was too tight: empirically the cell sometimes brings NR
--- back 90–150s after the mode toggle and we'd misclassify a slow
--- success as a failure → trigger the long fail cooldown for nothing.
+local STATE_PATH = fibocom.watchdog_state_path(MODEM_NAME)
+local RECOVERY_POLL_INTERVAL = 3
 local RECOVERY_MAX_WAIT
 
--- Log via `logger -t 5g-watchdog` so messages land in syslog (logread)
--- regardless of whether we're under procd or running standalone. We
--- deliberately don't also write to stderr: procd's ulog wiring would
--- duplicate every line in logread when the service is running normally,
--- which is the common case. The fork-per-log-line cost is fine — we
--- log on transitions only, so cadence is sub-1/min in steady state.
+local LOG_TAG = (MODEM_NAME == "modem") and "5g-watchdog" or ("5g-watchdog-" .. MODEM_NAME)
 local function log(fmt, ...)
     local msg = string.format(fmt, ...)
-    local p = io.popen("logger -t 5g-watchdog", "w")
+    local p = io.popen("logger -t " .. LOG_TAG, "w")
     if p then
         p:write(msg)
         p:close()
@@ -327,7 +335,7 @@ RECOVERY_MAX_WAIT         = fibocom_uci.get_number("fibocom", "watchdog", "recov
 local cooldown_ok         = fibocom_uci.get_number("fibocom", "watchdog", "cooldown_ok", 300)
 local cooldown_fail       = fibocom_uci.get_number("fibocom", "watchdog", "cooldown_fail", 300)
 local cooldown_fail_max   = fibocom_uci.get_number("fibocom", "watchdog", "cooldown_fail_max", 1800)
-local bearer_iface        = fibocom_uci.get_string("fibocom", "watchdog", "bearer_iface", "wwan")
+local bearer_iface        = MODEM_CFG.bearer_iface or fibocom_uci.get_string("fibocom", "watchdog", "bearer_iface", "wwan")
 local alert_after_failed  = fibocom_uci.get_number("fibocom", "watchdog", "alert_after_failed", 0)
 local alert_detach_secs   = fibocom_uci.get_number("fibocom", "watchdog", "alert_detach_seconds", 0)
 -- How long the AT probe must fail continuously before we shout about
