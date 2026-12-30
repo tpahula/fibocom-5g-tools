@@ -1,12 +1,12 @@
--- Display utilities for Quectel modem tools
+-- Display utilities for Fibocom FM350-GL modem tools
 -- Shared presentation logic for 5g-info and 5g-monitor
 
 local M = {}
 
 -- Load dependencies
-local frequency = require("quectel.frequency")
-local thresholds = require("quectel.thresholds")
-local utils = require("quectel.utils")
+local frequency = require("fibocom.frequency")
+local thresholds = require("fibocom.thresholds")
+local utils = require("fibocom.utils")
 
 -- ANSI escape codes
 M.ESC = "\027"
@@ -59,10 +59,17 @@ function M.format_signal(value, quality, show_label)
     local col = M.color(M.quality_color(quality))
     local reset = M.color(M.Colors.RESET)
 
-    if show_label and quality and quality ~= "" then
-        return string.format("%s%d%s (%s)", col, value, reset, quality)
+    local num_str
+    if value == math.floor(value) then
+        num_str = string.format("%d", value)
     else
-        return string.format("%s%d%s", col, value, reset)
+        num_str = string.format("%.1f", value)
+    end
+
+    if show_label and quality and quality ~= "" then
+        return string.format("%s%s%s (%s)", col, num_str, reset, quality)
+    else
+        return string.format("%s%s%s", col, num_str, reset)
     end
 end
 
@@ -130,9 +137,10 @@ function M.print_serving_cell(status)
         local rsrq_q = thresholds.rsrq_quality(nr.rsrq)
         local sinr_q = thresholds.sinr_quality(nr.sinr)
 
+        local mode_label = (status.serving.mode == "SA") and "5G-SA" or "5G-NSA"
         print("")
-        print(string.format("%s[5G-NSA - Band n%s]%s PCI: %s",
-            M.color(M.Colors.GREEN), nr.band or "?", M.color(M.Colors.RESET),
+        print(string.format("%s[%s - Band n%s]%s PCI: %s",
+            M.color(M.Colors.GREEN), mode_label, nr.band or "?", M.color(M.Colors.RESET),
             nr.pci or "?"))
 
         print(string.format("  RSRP: %s dBm | RSRQ: %s dB | SINR: %s dB",
@@ -218,11 +226,13 @@ function M.print_neighbours(status, max_rows)
             break
         end
 
+        local is_nr = (nb.rat == "5g")
         local rsrp_q = thresholds.rsrp_quality(nb.rsrp)
-        local freq_str = frequency.format_frequency(nb.arfcn or 0, false)
+        local freq_str = frequency.format_frequency(nb.arfcn or 0, is_nr)
+        local ch_label = is_nr and "ARFCN" or "EARFCN"
 
-        print(string.format("  %-3s %-18s | EARFCN: %s | PCI %3s | RSRP %s | (%s)",
-            nb.rat:upper(), freq_str, nb.arfcn or "?", nb.pci or "-",
+        print(string.format("  %-3s %-18s | %s: %s | PCI %3s | RSRP %s | (%s)",
+            nb.rat:upper(), freq_str, ch_label, nb.arfcn or "?", nb.pci or "-",
             M.format_signal(nb.rsrp, rsrp_q),
             nb.scope or "?"))
 

@@ -1,22 +1,24 @@
 #!/usr/bin/env lua
--- 5g-info: CLI tool for displaying Quectel modem information
+-- 5g-info: CLI tool for displaying Fibocom FM350-GL modem information
 
 package.path = "/usr/lib/lua/?.lua;/usr/lib/lua/?/init.lua;" .. package.path
 
-local quectel = require("quectel")
-local display = quectel.display
+local deps = require("fibocom.deps")
+local fibocom_uci = require("fibocom.uci")
 
 local output_json = false
 local section = "all"
+local check_deps_only = false
 
 local function print_usage()
     print("Usage: 5g-info [OPTIONS]")
     print("")
     print("Options:")
-    print("  --json       Output as JSON")
-    print("  --no-color   Disable colored output")
-    print("  --section X  Show only section (device, network, serving, ca, neighbours)")
-    print("  --help       Show this help")
+    print("  --json        Output as JSON")
+    print("  --no-color    Disable colored output")
+    print("  --section X   Show only section (device, network, serving, ca, neighbours)")
+    print("  --check-deps  Verify runtime dependencies and exit")
+    print("  --help        Show this help")
 end
 
 -- Parse arguments
@@ -25,17 +27,44 @@ while i <= #arg do
     local a = arg[i]
     if a == "--json" then
         output_json = true
-        display.set_color(false)
     elseif a == "--no-color" then
-        display.set_color(false)
+        -- handled after loading fibocom.display
     elseif a == "--section" then
         i = i + 1
         section = arg[i] or "all"
+    elseif a == "--check-deps" then
+        check_deps_only = true
     elseif a == "--help" or a == "-h" then
         print_usage()
         os.exit(0)
     end
     i = i + 1
+end
+
+local transport = fibocom_uci.get_string("fibocom", "modem", "transport", "mbim")
+if check_deps_only then
+    local res = deps.check({ profile = "info", transport = transport })
+    print(deps.format_report(res))
+    if not res.ok then
+        io.stderr:write("\n" .. deps.format_missing_error(res) .. "\n")
+        os.exit(1)
+    end
+    os.exit(0)
+end
+
+local deps_ok, deps_err = deps.require_for("info", transport)
+if not deps_ok then
+    io.stderr:write(deps_err .. "\n")
+    os.exit(1)
+end
+
+local fibocom = require("fibocom")
+local display = fibocom.display
+
+for _, a in ipairs(arg) do
+    if a == "--json" or a == "--no-color" then
+        display.set_color(false)
+    end
 end
 
 -- Check if stdout is a TTY
@@ -47,12 +76,12 @@ if posix_ok and posix.isatty then
 end
 
 -- Connect to modem
-local modem = quectel.create_modem()
+local modem = fibocom.create_modem()
 local ok, status = pcall(function() return modem:get_status() end)
 
 if not ok or not status then
     io.stderr:write("Error: Could not connect to modem\n")
-    io.stderr:write("Check that the modem is connected and /dev/ttyUSB2 is accessible\n")
+    io.stderr:write("Check that the FM350-GL is connected and " .. tostring(modem.device) .. " is accessible (" .. tostring(modem.transport) .. " transport)\n")
     os.exit(1)
 end
 

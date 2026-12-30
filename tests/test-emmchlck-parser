@@ -1,0 +1,49 @@
+#!/usr/bin/env lua
+-- Test suite for Fibocom FM350-GL AT+EMMCHLCK? parser
+
+package.path = "lua/?.lua;lua/?/init.lua;/usr/lib/lua/?.lua;/usr/lib/lua/?/init.lua;" .. package.path
+
+local parser = require("fibocom.parser")
+
+local passed = 0
+local failed = 0
+
+local function test(name, condition, msg)
+    if condition then
+        passed = passed + 1
+        print("  [OK] " .. name)
+    else
+        failed = failed + 1
+        print("  [FAIL] " .. name .. (msg and (": " .. msg) or ""))
+    end
+end
+
+print("=== Testing Fibocom AT+EMMCHLCK Parser ===")
+
+print("\nTest 1: Unlocked (+EMMCHLCK: 0)")
+local r1 = parser.parse_emmchlck("\r\n+EMMCHLCK: 0\r\n\r\nOK\r\n")
+test("parsed", r1 ~= nil)
+test("type=4g", r1 and r1.type == "4g")
+test("num_cells=0", r1 and r1.num_cells == 0)
+test("0 cells", r1 and #r1.cells == 0)
+
+print("\nTest 2: Locked (+EMMCHLCK: 1,7,0,1300,358,0)")
+local r2 = parser.parse_emmchlck("\r\n+EMMCHLCK: 1,7,0,1300,358,0\r\n\r\nOK\r\n")
+test("parsed", r2 ~= nil)
+test("type=4g", r2 and r2.type == "4g")
+test("num_cells=1", r2 and r2.num_cells == 1)
+test("earfcn=1300", r2 and r2.cells[1] and r2.cells[1].earfcn == 1300)
+test("pci=358", r2 and r2.cells[1] and r2.cells[1].pci == 358)
+
+print("\nTest 3: Locked 5-field format (+EMMCHLCK: 1,7,0,1800,294)")
+local r3 = parser.parse_emmchlck("+EMMCHLCK: 1,7,0,1800,294\r\nOK\r\n")
+test("parsed", r3 ~= nil and r3.num_cells == 1)
+test("earfcn=1800 pci=294", r3.cells[1].earfcn == 1800 and r3.cells[1].pci == 294)
+
+print("\nTest 4: Malformed / missing response")
+test("empty -> nil", parser.parse_emmchlck("") == nil)
+test("ERROR -> nil", parser.parse_emmchlck("ERROR\r\n") == nil)
+test("truncated locked -> nil", parser.parse_emmchlck("+EMMCHLCK: 1,7\r\nOK\r\n") == nil)
+
+print(string.format("\n=== Results ===\nPassed: %d, Failed: %d", passed, failed))
+os.exit(failed > 0 and 1 or 0)

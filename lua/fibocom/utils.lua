@@ -1,9 +1,9 @@
--- Utility functions for Quectel modem library
+-- Utility functions for Fibocom FM350-GL modem library
 
 local M = {}
 
 -- Load frequency module for enrichment
-local frequency = require("quectel.frequency")
+local frequency = require("fibocom.frequency")
 
 -- Load posix.time for sleep (optional, graceful fallback)
 local posix_time_ok, posix_time = pcall(require, "posix.time")
@@ -191,7 +191,11 @@ function M.add_frequency_info(status)
                 end
             end
             if carrier.bandwidth_rb then
-                carrier.bandwidth_mhz = frequency.lte_bandwidth_mhz(carrier.bandwidth_rb, true)
+                if carrier.rat == "5g" then
+                    carrier.bandwidth_mhz = frequency.nr5g_bandwidth_mhz(carrier.bandwidth_rb)
+                else
+                    carrier.bandwidth_mhz = frequency.lte_bandwidth_mhz(carrier.bandwidth_rb, true)
+                end
             end
         end
 

@@ -190,38 +190,50 @@ local LTE_BW_RB = {
     [6] = 1.4, [15] = 3, [25] = 5, [50] = 10, [75] = 15, [100] = 20
 }
 
--- NR5G Bandwidth index mapping
+-- NR5G Bandwidth index mapping (legacy/3GPP index) and FM350 MHz*5 encoding
 local NR5G_BW_INDEX = {
     [0] = 5, [1] = 10, [2] = 15, [3] = 20, [4] = 25, [5] = 30,
     [6] = 40, [7] = 50, [8] = 60, [9] = 70, [10] = 80, [11] = 90,
     [12] = 100, [13] = 200, [14] = 400
 }
 
+-- FM350 AT+GTCCINFO? / AT+GTCAINFO? NR bandwidth values are MHz * 5
+-- (e.g. 25 -> 5 MHz, 100 -> 20 MHz, 250 -> 50 MHz, 450 -> 90 MHz, 500 -> 100 MHz)
+local FM350_NR_BW = {
+    [25] = 5, [50] = 10, [75] = 15, [100] = 20, [125] = 25, [150] = 30,
+    [175] = 35, [200] = 40, [225] = 45, [250] = 50, [300] = 60, [350] = 70,
+    [400] = 80, [450] = 90, [500] = 100, [1000] = 200, [2000] = 400
+}
+
 --- Get LTE bandwidth in MHz from index or RB count
--- @param value Bandwidth index (from QENG) or RB count (from QCAINFO)
--- @param from_qcainfo True if value is RB count
+-- @param value Bandwidth index (0..5) or RB count (6,15,25,50,75,100)
+-- @param from_rb True if value is RB count (as in FM350 GTCCINFO/GTCAINFO)
 -- @return Bandwidth in MHz, or nil if unknown
-function M.lte_bandwidth_mhz(value, from_qcainfo)
-    if from_qcainfo then
+function M.lte_bandwidth_mhz(value, from_rb)
+    if from_rb then
         return LTE_BW_RB[value]
     else
-        return LTE_BW_INDEX[value]
+        return LTE_BW_INDEX[value] or LTE_BW_RB[value]
     end
 end
 
---- Get NR5G bandwidth in MHz from index
--- @param index Bandwidth index from modem
+--- Get NR5G bandwidth in MHz from FM350 MHz*5 code or legacy index
+-- @param value Bandwidth code from modem
 -- @return Bandwidth in MHz, or nil if unknown
-function M.nr5g_bandwidth_mhz(index)
-    return NR5G_BW_INDEX[index]
+function M.nr5g_bandwidth_mhz(value)
+    return FM350_NR_BW[value] or NR5G_BW_INDEX[value]
 end
 
 --- Format bandwidth as string
 -- @param bw_mhz Bandwidth in MHz
--- @return String like "20 MHz" or "? MHz" if nil
+-- @return String like "20 MHz" or "1.4 MHz" or "? MHz" if nil
 function M.format_bandwidth(bw_mhz)
     if bw_mhz then
-        return string.format("%.0f MHz", bw_mhz)
+        if bw_mhz == math.floor(bw_mhz) then
+            return string.format("%.0f MHz", bw_mhz)
+        else
+            return string.format("%.1f MHz", bw_mhz)
+        end
     else
         return "? MHz"
     end

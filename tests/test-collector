@@ -22,7 +22,7 @@ if not ok then
     os.exit(0)
 end
 
-local probe_device = require("quectel").load_config().device or "/dev/ttyUSB2"
+local probe_device = require("fibocom").load_config().device or "/dev/ttyUSB2"
 local probe_handle = io.open(probe_device, "r")
 if not probe_handle then
     print("=== Testing Prometheus Collector ===")
@@ -76,7 +76,7 @@ modem:close()
 -- Third test: load and run the collector
 print("")
 print("4. Loading collector module...")
-local ok, collector = pcall(require, "prometheus-collectors.quectel")
+local ok, collector = pcall(require, "prometheus-collectors.fibocom")
 if not ok then
     print("   FAILED: " .. tostring(collector))
     os.exit(1)

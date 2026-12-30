@@ -1,17 +1,30 @@
 #!/usr/bin/env lua
--- 5g-lock: lock a Quectel modem to the bands and cells configured in UCI.
+-- 5g-lock: lock a Fibocom FM350-GL modem to the bands and cells configured in UCI.
 --
--- Bands go through ModemManager (mmcli --set-current-bands), the same
--- path LuCI's luci-app-modemctl takes, so the modem has one band writer.
--- Cells go through AT+QNWLOCK: ModemManager has no cell lock.
+-- Bands go through ModemManager (`mmcli --set-current-bands`) when supported,
+-- with automatic fallback to `AT+GTACT` (over MBIM AT tunnel or serial) when
+-- ModemManager does not expose FM350 band lists or `band_backend='at'` is set.
+-- Note: `AT+GTACT` is volatile on FM350-GL, so `5g-cell-lock` re-applies at boot.
+-- LTE cell locks go through `AT+EMMCHLCK` (1 LTE cell at a time; 5G NR cell
+-- locking is not supported by FM350-GL firmware).
 
 package.path = "/usr/lib/lua/?.lua;/usr/lib/lua/?/init.lua;" .. package.path
 
-local quectel = require("quectel")
-local utils = quectel.utils
-local guard = require("quectel.lock_guard")
-local quectel_uci = require("quectel.uci")
-local bands = require("quectel.bands")
+local deps = require("fibocom.deps")
+local fibocom_uci = require("fibocom.uci")
+do
+    local transport = fibocom_uci.get_string("fibocom", "modem", "transport", "mbim")
+    local ok, err = deps.require_for("lock", transport)
+    if not ok then
+        io.stderr:write(err .. "\n")
+        os.exit(1)
+    end
+end
+
+local fibocom = require("fibocom")
+local utils = fibocom.utils
+local guard = require("fibocom.lock_guard")
+local bands = require("fibocom.bands")
 local jsonc = require("luci.jsonc")
 
 --- Log to syslog. A rollback happens unattended, often at boot, and has
@@ -23,11 +36,6 @@ local function log(fmt, ...)
     print(msg)
 end
 
--- Records a cell list that stranded the radio, and the operator it did
--- it on. Lives in /etc because it has to outlive the reboot that clears
--- the lock — /var/run is tmpfs, and the whole point is to stop the next
--- boot re-applying the same list. See quectel.lock_guard.lock_signature
--- and should_skip_boot_apply.
 local FAIL_MARKER = "/etc/5g-cell-lock.failed"
 
 local function read_fail_marker()
@@ -57,19 +65,6 @@ local function ifstatus(iface)
     return jsonc.parse(out)
 end
 
---- Watch for service after a lock has been applied, and clear the lock
---- if it never arrives.
----
---- A cell lock pins the modem to a whitelist. If every cell on it goes
---- unreachable the modem has nowhere to reselect to and there is no
---- service at all — which is exactly what happened on 2026-09-04, for
---- ~14 minutes. What rescued it then was that cell locks do not survive
---- a reboot; now that we re-apply them at boot, that is gone, so the
---- lock has to be able to undo itself.
--- @param locks lock types to clear on rollback ("common/4g", "common/5g")
--- @param clear function(lock_type) -> true once the modem reads back no
---   lock of that type
--- @return true when service was seen with the lock in force
 local function verify_or_rollback(verify_seconds, iface, sig, locks, clear)
     if verify_seconds <= 0 then
         log("verification disabled (lock_verify_seconds=0) — keeping the lock unconditionally")
@@ -94,16 +89,7 @@ local function verify_or_rollback(verify_seconds, iface, sig, locks, clear)
                 service_seen = service_seen }) then
             log("NO service %ds after applying the cell lock — clearing it "
                 .. "so the modem can reselect freely", elapsed)
-            -- Record the list that stranded us BEFORE trying to clear.
-            -- Clearing can fail outright (+CME ERROR 904 was observed on
-            -- a radio too far gone to take the command), and it is
-            -- exactly that case where the next boot must not re-apply.
             write_fail_marker(sig)
-            -- Cleared like any other lock change: confirmed by reading the
-            -- lock back, never by the reply. On jeeves, 2026-12-09, the
-            -- reply to the 4G clear came after the timeout and the 5G clear
-            -- took it for its own: 4G reported refused but cleared, 5G
-            -- reported cleared but still in force.
             local stuck = {}
             for _, lock_type in ipairs(locks) do
                 if not clear(lock_type) then table.insert(stuck, lock_type) end
@@ -128,52 +114,39 @@ end
 local function print_usage()
     print("Usage: 5g-lock [OPTION]...")
     print("")
-    print("Lock a Quectel modem to the bands and cells configured in UCI.")
+    print("Lock a Fibocom FM350-GL modem to the bands and LTE cell configured in UCI.")
     print("")
     print("Options:")
-    print("  --apply            Apply bands and cell locks from UCI")
-    print("  --reset            Allow every band and clear the cell locks on the")
+    print("  --apply            Apply bands and cell lock from UCI")
+    print("  --reset            Allow every band and clear the cell lock on the")
     print("                     modem (UCI is untouched: the next boot re-applies it)")
     print("  --lte-bands=LIST   Set the LTE band list (e.g. 1,3,7,20, or 'all'),")
     print("  --nr-bands=LIST    and/or the 5G NR one, on the modem and in UCI")
     print("  --wait=SECS        Wait SECS seconds before applying (with --apply)")
     print("  --verify           After applying, wait for service and clear the")
     print("                     cell lock if none appears (with --apply).")
-    print("                     Window: quectel.modem.lock_verify_seconds.")
+    print("                     Window: fibocom.modem.lock_verify_seconds.")
     print("  --help             Show this help")
     print("")
     print("With no options, shows the configured locks and the modem's.")
     print("")
-    print("UCI configuration (in /etc/config/quectel):")
+    print("UCI configuration (in /etc/config/fibocom):")
     print("  config modem 'modem'")
     print("    list lte_bands '1'")
     print("    list lte_bands '3'")
     print("    list nr5g_bands '78'")
-    print("    list lte_cells '275,280'        # earfcn,pci")
-    print("    list nr5g_cells '920,648768,15,78'  # pci,arfcn,scs,band")
-    print("    option cell_lock_operator '22201'   # MCC+MNC")
-    print("")
-    print("No list = every band of that RAT. Bands are set through ModemManager,")
-    print("which writes one NR list to both SA and NSA. 3G bands are left alone.")
-    print("A band list that leaves a locked cell outside it is refused.")
-    print("The modem forgets cell locks at reboot: 5g-cell-lock re-applies")
-    print("both bands and cells at boot.")
-    print("")
-    print("The locks are the modem's, not a SIM's. A cell lock is applied only")
-    print("on the operator in cell_lock_operator; on another operator's SIM it")
-    print("is cleared. Unset, --apply --verify records the SIM's operator there")
-    print("the first time service comes up with the lock in force.")
+    print("    list lte_cells '1300,358'           # earfcn,pci (max 1 on FM350-GL)")
+    print("    option cell_lock_operator '24405'   # MCC+MNC")
 end
 
 -- ---------------------------------------------------------------------
--- bands, through ModemManager
+-- bands, through ModemManager with AT+GTACT fallback
 -- ---------------------------------------------------------------------
 
 local function shell_quote(s)
     return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
 end
 
---- supported and current bands, as MM names, or nil + error
 local function mm_bands()
     local out, code = utils.run("mmcli -m any -J")
     if code ~= 0 then
@@ -188,8 +161,6 @@ local function mm_bands()
     return generic["supported-bands"] or {}, generic["current-bands"] or {}
 end
 
---- MCC+MNC of the SIM in use, as ModemManager reads it from the SIM, or
---- nil when it cannot be read (no SIM, "--", mmcli failing).
 local function sim_operator()
     local out, code = utils.run("mmcli -m any -J")
     if code ~= 0 then return nil end
@@ -208,22 +179,50 @@ local function sim_operator()
     return op
 end
 
+local function apply_bands_at(lte, nr, config)
+    local m = fibocom.modem.new(config.device, config.timeout,
+                                (config.lock_max_hold_seconds + 5) * 1000,
+                                0, 60, {
+                                    transport  = config.transport,
+                                    mbim_proxy = config.mbim_proxy,
+                                })
+    local ok, err = m:set_gtact(lte, nr)
+    m:close()
+    if not ok then return nil, tostring(err) end
+    return true, true
+end
+
 --- Bring the modem's bands to the given lists (nil = every band).
 -- @return true and whether anything changed, or nil + error
-local function apply_bands(lte, nr)
+local function apply_bands(lte, nr, config)
+    local backend = (config and config.band_backend) or "auto"
+    if backend == "at" then
+        return apply_bands_at(lte, nr, config)
+    end
+
     local supported, current, err = mm_bands()
-    if not supported then return nil, err end
-    local target, perr = bands.plan(supported, current, lte, nr)
-    if not target then return nil, perr end
-    if bands.same(target, current) then
-        return true, false
+    if supported then
+        local target, perr = bands.plan(supported, current, lte, nr)
+        if target then
+            if bands.same(target, current) then
+                return true, false
+            end
+            local out, code = utils.run("mmcli -m any --set-current-bands="
+                                  .. shell_quote(bands.mm_arg(target)))
+            if code == 0 then
+                return true, true
+            end
+            err = "mmcli --set-current-bands: " .. out:gsub("%s+$", "")
+        else
+            err = perr
+        end
     end
-    local out, code = utils.run("mmcli -m any --set-current-bands="
-                          .. shell_quote(bands.mm_arg(target)))
-    if code ~= 0 then
-        return nil, "mmcli --set-current-bands: " .. out:gsub("%s+$", "")
+
+    if backend == "auto" and config then
+        log("mmcli band lock unavailable (%s); falling back to AT+GTACT", tostring(err))
+        return apply_bands_at(lte, nr, config)
     end
-    return true, true
+    return nil, err
 end
 
 local function band_label(list, prefix)
@@ -233,16 +232,20 @@ local function band_label(list, prefix)
     return table.concat(parts, " ")
 end
 
---- Refuse a configuration that can strand the radio, before touching it.
+--- Refuse a configuration that can strand the radio or is unsupported by FM350-GL.
 local function check_config(config)
+    if config.nr5g_cells and #config.nr5g_cells > 0 then
+        return nil, "Fibocom FM350-GL does not support 5G NR cell locking via AT+EMMCHLCK; remove nr5g_cells from /etc/config/fibocom"
+    end
+    if config.lte_cells and #config.lte_cells > 1 then
+        return nil, "Fibocom FM350-GL AT+EMMCHLCK supports locking only one LTE cell at a time"
+    end
     if config.lte_cells and #config.lte_cells > 0 then
         local cells_ok, offender = guard.validate_cells(config.lte_cells)
-        if not cells_ok then
+        if not cells_ok or (config.lte_cells[1].earfcn > 46589) then
+            offender = offender or config.lte_cells[1]
             return nil, string.format(
-                "%s,%s is not a valid LTE cell (EARFCN 0-262143, PCI 0-503). "
-                .. "Locking to an out-of-range cell does not fail cleanly: the "
-                .. "modem stores a corrupt entry, strands the radio and then "
-                .. "refuses to clear it.",
+                "%s,%s is not a valid FM350-GL LTE cell (EARFCN 0-46589, PCI 0-503).",
                 tostring(offender and offender.earfcn),
                 tostring(offender and offender.pci))
         end
@@ -255,23 +258,15 @@ end
 -- status
 -- ---------------------------------------------------------------------
 
---- Band preferences as the modem holds them. ModemManager writes LTE,
---- NR SA and NR NSA together but reports NR as the union of SA and NSA:
---- the AT view keeps them apart.
 local function print_band_status(modem)
-    local mode = modem:get_band_config("mode_pref")
-    print(string.format("  Mode: %s", mode or "?"))
-
-    for _, b in ipairs({
-            { "lte_band", "LTE bands" },
-            { "nsa_nr5g_band", "5G NR NSA bands" },
-            { "nr5g_band", "5G NR SA bands" } }) do
-        local value = modem:get_band_config(b[1])
-        if type(value) == "table" then
-            value = table.concat(value, ":")
-        end
-        print(string.format("  %s: %s", b[2], value or "?"))
+    local gtact = modem:get_gtact()
+    if not gtact then
+        print("  Mode: ? (AT+GTACT? unavailable)")
+        return
     end
+    print(string.format("  Mode: %s (rat=%d)", gtact.mode_pref or "?", gtact.rat or 0))
+    print("  LTE bands: " .. (#gtact.lte_bands > 0 and table.concat(gtact.lte_bands, ":") or "?"))
+    print("  5G NR bands: " .. (#gtact.nr5g_bands > 0 and table.concat(gtact.nr5g_bands, ":") or "?"))
 end
 
 local function format_lte_cells(cells)
@@ -298,13 +293,7 @@ local function print_cell_lock_status(modem)
     else
         print("  LTE cell lock: none")
     end
-
-    local nr_lock = modem:get_cell_lock("common/5g")
-    if nr_lock and nr_lock.num_cells > 0 then
-        print("  5G NR cell lock: " .. format_nr_cells(nr_lock.cells))
-    else
-        print("  5G NR cell lock: none")
-    end
+    print("  5G NR cell lock: unsupported on FM350-GL (AT+EMMCHLCK is LTE-only)")
 end
 
 local function print_config(config)
@@ -313,10 +302,8 @@ local function print_config(config)
     print("  5G NR bands: " .. band_label(config.nr5g_bands, "n"))
     print("  LTE cells: " .. (config.lte_cells and #config.lte_cells > 0
                               and format_lte_cells(config.lte_cells) or "none"))
-    print("  5G NR cells: " .. (config.nr5g_cells and #config.nr5g_cells > 0
-                                and format_nr_cells(config.nr5g_cells) or "none"))
-    print("  Cell lock operator: " .. quectel_uci.get_string(
-        "quectel", "modem", "cell_lock_operator",
+    print("  Cell lock operator: " .. fibocom_uci.get_string(
+        "fibocom", "modem", "cell_lock_operator",
         "any (the first verified apply records it)"))
 end
 
@@ -330,24 +317,17 @@ local function print_status(modem, config)
 end
 
 -- ---------------------------------------------------------------------
--- cells, through AT
+-- cells, through AT+EMMCHLCK
 -- ---------------------------------------------------------------------
 
 local function lte_key(c) return c.earfcn .. "," .. c.pci end
-local function nr_key(c)
-    return table.concat({ c.pci, c.arfcn, c.scs, c.band }, ",")
-end
 
---- Make one cell lock (4G or 5G) match the config. The lock read back
---- decides, not the reply to the command (see guard.apply_cell_lock), and
---- a lock already in force is left alone: re-sending it makes the modem
---- reselect, and this runs again whenever the quectel config is reloaded.
--- @return true; or nil after reporting, plus true when the lock may still
---   be in force (written, but the AT port never answered to confirm it)
 local function apply_cells(modem, kind, wanted)
-    local lock_type = kind == "4g" and "common/4g" or "common/5g"
-    local label = kind == "4g" and "LTE cell lock" or "5G NR cell lock"
-    local fmt = kind == "4g" and format_lte_cells or format_nr_cells
+    if kind == "5g" then
+        return true
+    end
+    local lock_type = "common/4g"
+    local label = "LTE cell lock"
     wanted = wanted or {}
 
     local result, err, state = guard.apply_cell_lock({
@@ -358,19 +338,15 @@ local function apply_cells(modem, kind, wanted)
         end,
         write = function(cells)
             if #cells == 0 then return modem:clear_cell_lock(lock_type) end
-            if kind == "4g" then return modem:set_cell_lock_4g(cells) end
-            return modem:set_cell_lock_5g(cells)
+            return modem:set_cell_lock_4g(cells)
         end,
-        -- Waiting out a reselection can take minutes, well past the hold
-        -- this declares on the port: let go of it between reads (the
-        -- next read reopens it), or other tools take it back mid-use.
         sleep = function(s)
             modem:close()
             utils.sleep(s)
         end,
-    }, wanted, { key = kind == "4g" and lte_key or nr_key })
+    }, wanted, { key = lte_key })
 
-    local what = #wanted > 0 and fmt(wanted) or "none"
+    local what = #wanted > 0 and format_lte_cells(wanted) or "none"
     if result == "unchanged" then
         print(string.format("  %s: %s (already in force)", label, what))
     elseif result == "applied" then
@@ -382,7 +358,6 @@ local function apply_cells(modem, kind, wanted)
     return true
 end
 
---- ModemManager's state for the modem, or nil.
 local function mm_state()
     local out, code = utils.run("mmcli -m any -J")
     if code ~= 0 then return nil end
@@ -390,7 +365,6 @@ local function mm_state()
     return type(parsed) == "table" and parsed.modem and parsed.modem.generic
            and parsed.modem.generic.state or nil
 end
-
 
 -- ---------------------------------------------------------------------
 -- main
@@ -432,9 +406,8 @@ local function die(msg)
     os.exit(1)
 end
 
-local config = quectel.load_config()
+local config = fibocom.load_config()
 
--- Bands only: no AT needed, so it never queues behind a cell scan.
 if action == "set-bands" then
     local lte, nr = config.lte_bands, config.nr5g_bands
     local perr
@@ -451,15 +424,14 @@ if action == "set-bands" then
     local ok, err = bands.check_cells(lte, nr, config.lte_cells, config.nr5g_cells)
     if not ok then die("refusing: " .. err) end
 
-    local applied, changed = apply_bands(lte, nr)
+    local applied, changed = apply_bands(lte, nr, config)
     if not applied then die(changed) end
-    -- The config follows the modem only once the modem took it.
     if set_lte then
-        ok, err = quectel_uci.set_list("quectel", "modem", "lte_bands", lte)
+        ok, err = fibocom_uci.set_list("fibocom", "modem", "lte_bands", lte)
         if not ok then die("bands set, but UCI not updated: " .. err) end
     end
     if set_nr then
-        ok, err = quectel_uci.set_list("quectel", "modem", "nr5g_bands", nr)
+        ok, err = fibocom_uci.set_list("fibocom", "modem", "nr5g_bands", nr)
         if not ok then die("bands set, but UCI not updated: " .. err) end
     end
     log("bands %s: LTE %s, 5G NR %s", changed and "set" or "unchanged",
@@ -470,7 +442,7 @@ end
 if action == "apply" and wait_seconds > 0 then
     print(string.format("Waiting for %d seconds...", wait_seconds))
     utils.sleep(wait_seconds)
-    config = quectel.load_config()
+    config = fibocom.load_config()
 end
 
 if action == "apply" then
@@ -478,32 +450,16 @@ if action == "apply" then
     if not ok then die("refusing to apply: " .. err) end
 end
 
--- Connect to the modem's AT port.
---
--- Deliberately patient, unlike the pollers: this is a one-shot action a
--- person (or the boot-time init script) asked for, and failing it
--- because 5g-led-bars happened to be mid-poll is useless behaviour. The
--- wait is longer than the hold the quectel tools declare, so none of
--- them can keep us out — at worst we wait for the hold to expire and
--- reclaim. A cell scan from luci-app-modemctl declares minutes: during
--- one, this fails with "locked by another process", which is the truth.
--- Contention is heaviest precisely when the init script runs, with
--- every daemon starting at once.
---
--- Opened only once the bands are done: waiting out a reconnect while
--- holding the port would outlast the hold we declare, and another tool
--- would take the port back while we still use it.
-local lock_ceiling = quectel_uci.get_number(
-    "quectel", "modem", "lock_max_hold_seconds", 15)
--- The hold we declare: a cell lock confirmed by reading back, retried up
--- to three times with a pause, outlasts the pollers' 15s.
+local lock_ceiling = fibocom_uci.get_number(
+    "fibocom", "modem", "lock_max_hold_seconds", 15)
 local AT_HOLD_SECONDS = 60
 local function open_at()
-    -- No shared read cache: this acts on what it reads, and reads a lock
-    -- back right after setting it.
-    local m = quectel.modem.new(config.device, config.timeout,
+    local m = fibocom.modem.new(config.device, config.timeout,
                                 (lock_ceiling + 5) * 1000,
-                                0, AT_HOLD_SECONDS)
+                                0, AT_HOLD_SECONDS, {
+                                    transport  = config.transport,
+                                    mbim_proxy = config.mbim_proxy,
+                                })
     local opened, oerr = m:open()
     if not opened then die(tostring(oerr)) end
     return m
@@ -519,8 +475,8 @@ end
 local failed = false
 
 if action == "reset" then
-    print("Allowing every band and clearing the cell locks on the modem...")
-    local ok, res = apply_bands(nil, nil)   -- res: changed, or the error
+    print("Allowing every band and clearing the LTE cell lock on the modem...")
+    local ok, res = apply_bands(nil, nil, config)
     if ok then
         print("  Bands: every band")
         if res then
@@ -533,7 +489,6 @@ if action == "reset" then
     end
     local modem = open_at()
     failed = not apply_cells(modem, "4g", {}) or failed
-    failed = not apply_cells(modem, "5g", {}) or failed
     print("")
     print_status(modem, config)
     modem:close()
@@ -541,36 +496,28 @@ if action == "reset" then
 end
 
 if action == "apply" then
-    print("Applying bands and cell locks from UCI...")
-    local ok, changed = apply_bands(config.lte_bands, config.nr5g_bands)
+    print("Applying bands and LTE cell lock from UCI...")
+    local ok, changed = apply_bands(config.lte_bands, config.nr5g_bands, config)
     local band_text = string.format("LTE %s, 5G NR %s",
         band_label(config.lte_bands, "B"), band_label(config.nr5g_bands, "n"))
     if ok then
         print(string.format("  Bands: %s%s", band_text,
                             changed and "" or " (already in force)"))
     else
-        -- The cells were checked against these bands, not the ones the
-        -- modem still has: do not lock them onto a band set we failed to
-        -- apply.
         log("bands not applied (%s): %s; cell locks left as they are",
             band_text, tostring(changed))
         os.exit(1)
     end
     if changed then
-        -- The modem re-registers and netifd cycles it: AT sent meanwhile
-        -- gets late replies. Let the reconnect finish first.
         local back, how = guard.wait_reconnect(mm_state, utils.sleep)
         print(string.format("  Reconnect after the band change: %s", how))
         if not back then log("band change: %s; going on with the cell locks", how) end
     end
 
-    -- A cell lock names cells of one operator's network: another
-    -- operator's SIM finds none of them. It is applied only on the
-    -- operator it was verified on. See guard.cell_lock_for_sim.
-    local lte_cells, nr_cells = config.lte_cells or {}, config.nr5g_cells or {}
+    local lte_cells = config.lte_cells or {}
     local operator, binding, bound
-    if #lte_cells > 0 or #nr_cells > 0 then
-        bound = quectel_uci.get_string("quectel", "modem", "cell_lock_operator", nil)
+    if #lte_cells > 0 then
+        bound = fibocom_uci.get_string("fibocom", "modem", "cell_lock_operator", nil)
         operator = sim_operator()
         binding = guard.cell_lock_for_sim(bound, operator)
         if binding == "unknown" then
@@ -580,72 +527,56 @@ if action == "apply" then
         elseif binding == "other" then
             log("the cell lock is for operator %s, the SIM in use is %s: "
                 .. "not applied", bound, operator)
-            lte_cells, nr_cells = {}, {}
+            lte_cells = {}
         end
     end
 
-    -- With --verify (boot, SIM switch) a list that stranded the modem is
-    -- not tried again on the operator it stranded: the rollback cannot
-    -- always undo such a lock, and only a reboot drops it then. Another
-    -- operator's SIM is not blocked by it. See guard.lock_signature.
-    local sig = guard.lock_signature(operator, lte_cells, nr_cells)
-    if verify and (#lte_cells > 0 or #nr_cells > 0)
+    local sig = guard.lock_signature(operator, lte_cells, {})
+    if verify and #lte_cells > 0
             and guard.should_skip_boot_apply(read_fail_marker(), sig) then
-        log("NOT applying the cell locks: on operator %s these lists left the "
+        log("NOT applying the cell lock: on operator %s this list left the "
             .. "modem with no service before (see %s). Edit "
-            .. "quectel.modem.lte_cells or nr5g_cells to try again",
+            .. "fibocom.modem.lte_cells to try again",
             operator or "unknown", FAIL_MARKER)
         os.exit(0)
     end
 
     local modem = open_at()
     local lte_ok, lte_maybe = apply_cells(modem, "4g", lte_cells)
-    local nr_ok, nr_maybe = apply_cells(modem, "5g", nr_cells)
-    failed = not lte_ok or not nr_ok or failed
+    failed = not lte_ok or failed
 
     print("")
     print_status(modem, config)
 
-    -- A cell lock re-applied at every boot is a lock a reboot cannot
-    -- clear, so it has to be able to clear itself. Bands alone are not
-    -- rolled back: check_config already refused bands that leave a
-    -- locked cell out, and with no cell lock there is nothing to undo.
-    -- A lock written into a mute port could not be confirmed, but it is
-    -- most likely in force: guard it all the same. Unguarded is the one
-    -- outcome a boot-time lock must not have.
-    -- Release the port for the wait: the rollback reopens it if needed.
     modem:close()
     local guarded = guard.locks_to_guard({
         { type = "common/4g", cells = lte_cells, ok = lte_ok, maybe = lte_maybe },
-        { type = "common/5g", cells = nr_cells, ok = nr_ok, maybe = nr_maybe },
     })
     if verify and #guarded > 0 then
-        local verify_seconds = quectel_uci.get_number(
-            "quectel", "modem", "lock_verify_seconds", 120)
-        local iface = quectel_uci.get_string(
-            "quectel", "watchdog", "bearer_iface", "wwan")
+        local verify_seconds = fibocom_uci.get_number(
+            "fibocom", "modem", "lock_verify_seconds", 120)
+        local iface = fibocom_uci.get_string(
+            "fibocom", "watchdog", "bearer_iface", "wwan")
         print("")
         local verified = verify_or_rollback(verify_seconds, iface, sig, guarded,
-            function(lock_type)
-                return apply_cells(modem, lock_type == "common/4g" and "4g" or "5g", {})
+            function()
+                return apply_cells(modem, "4g", {})
             end)
-        -- Bind the lock to the operator it was verified on, so that a SIM
-        -- on another operator does not get it.
         if verified and binding == "unbound" then
             if not operator then
                 log("the SIM's operator cannot be read: the cell lock is not "
-                    .. "bound to an operator; set quectel.modem.cell_lock_operator "
+                    .. "bound to an operator; set fibocom.modem.cell_lock_operator "
                     .. "(MCC+MNC) by hand")
             else
-                local ok, err = quectel_uci.set_option(
-                    "quectel", "modem", "cell_lock_operator", operator)
-                if ok then
+                local uok, uerr = fibocom_uci.set_option(
+                    "fibocom", "modem", "cell_lock_operator", operator)
+                if uok then
                     log("cell lock verified on operator %s: recorded in "
-                        .. "quectel.modem.cell_lock_operator, a SIM on another "
+                        .. "fibocom.modem.cell_lock_operator, a SIM on another "
                         .. "operator will not get it", operator)
                 else
                     log("cell lock verified on operator %s, but not recorded "
-                        .. "in UCI: %s", operator, tostring(err))
+                        .. "in UCI: %s", operator, tostring(uerr))
                 end
             end
         end

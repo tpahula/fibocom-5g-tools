@@ -1,35 +1,35 @@
 #!/usr/bin/env lua
--- at: Simple AT command wrapper for Quectel modem
+-- at: Simple AT command wrapper for Fibocom FM350-GL modem (MBIM or serial)
 
 package.path = "/usr/lib/lua/?.lua;/usr/lib/lua/?/init.lua;" .. package.path
 
-local quectel = require("quectel")
+local fibocom = require("fibocom")
 
 -- Default commands to run when called without arguments
 local DEFAULT_COMMANDS = {
     "ATI",
-    "AT+QSPN",
-    'AT+QNWPREFCFG="mode_pref"',
-    'AT+QNWPREFCFG="nsa_nr5g_band"',
-    'AT+QNWPREFCFG="lte_band"',
-    'AT+QNWLOCK="common/4g"',
-    'AT+QNWLOCK="common/5g"',
-    "AT+QCAINFO",
-    'AT+QENG="servingcell"',
-    'AT+QENG="neighbourcell"',
+    "AT+CGSN",
+    "AT+COPS?",
+    "AT+GTACT?",
+    "AT+EMMCHLCK?",
+    "AT+CESQ",
+    "AT+GTCCINFO?",
+    "AT+GTCAINFO?",
+    "AT+GTSENRDTEMP=0",
 }
 
 local function print_usage()
-    print("Usage: at [COMMAND...]")
+    print("Usage: fibocom-at [COMMAND...]")
     print("")
-    print("Send AT commands to the Quectel modem.")
+    print("Send AT commands to the Fibocom FM350-GL modem (via MBIM or serial).")
     print("")
     print("If no command is specified, runs a default set of info commands.")
     print("")
     print("Examples:")
-    print("  at ATI                    # Get modem info")
-    print("  at 'AT+QENG=\"servingcell\"'  # Get serving cell")
-    print("  at AT+CSQ AT+CREG?        # Multiple commands")
+    print("  fibocom-at ATI                  # Get modem info")
+    print("  fibocom-at 'AT+GTCCINFO?'       # Get serving & neighbour cells")
+    print("  fibocom-at 'AT+GTCAINFO?'       # Get carrier aggregation info")
+    print("  fibocom-at AT+CESQ 'AT+GTACT?'  # Multiple commands")
 end
 
 -- Parse arguments
@@ -49,7 +49,7 @@ if #commands == 0 then
 end
 
 -- Connect to modem
-local modem = quectel.create_modem()
+local modem = fibocom.create_modem()
 local ok, err = modem:open()
 if not ok then
     io.stderr:write("Error: " .. tostring(err) .. "\n")

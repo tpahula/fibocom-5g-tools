@@ -1,0 +1,112 @@
+#!/usr/bin/env lua
+-- Test suite for fibocom.deps dependency checker
+
+package.path = "lua/?.lua;lua/?/init.lua;/usr/lib/lua/?.lua;/usr/lib/lua/?/init.lua;" .. package.path
+
+local deps = require("fibocom.deps")
+
+local passed = 0
+local failed = 0
+
+local function test(name, condition, msg)
+    if condition then
+        passed = passed + 1
+        print("  [OK] " .. name)
+    else
+        failed = failed + 1
+        print("  [FAIL] " .. name .. (msg and (": " .. msg) or ""))
+    end
+end
+
+print("=== Testing fibocom.deps ===")
+
+-- Helper builders for mock environments
+local function make_env(opts)
+    opts = opts or {}
+    local mods = opts.mods or { posix = true, uci = true, ["luci.jsonc"] = true }
+    local bins = opts.bins or { mbimcli = true, mmcli = true, ifstatus = true, ifdown = true, ifup = true, logger = true, curl = true }
+    local files = opts.files or { ["/dev/wwan0mbim0"] = true }
+    local fibocom_mbim = (opts.fibocom_mbim ~= false)
+
+    return {
+        module_exists = function(name) return mods[name] == true end,
+        command_exists = function(bin) return bins[bin] == true end,
+        file_exists = function(path) return files[path] == true end,
+        run = function(cmd)
+            if cmd:find("mbimcli %-%-help") then
+                if fibocom_mbim then
+                    return "  --fibocom-set-at-command=<AT command>\n", 0
+                else
+                    return "Unknown option --help-fibocom\n", 1
+                end
+            end
+            return "", 0
+        end,
+    }
+end
+
+print("\nTest 1: All MBIM dependencies present")
+local env1 = make_env()
+env1.profile = "all"
+env1.transport = "mbim"
+env1.device = "/dev/wwan0mbim0"
+local r1 = deps.check(env1)
+test("ok is true", r1.ok == true)
+test("no missing required", #r1.missing_required == 0)
+test("no missing optional", #r1.missing_optional == 0)
+test("format_missing_error returns nil", deps.format_missing_error(r1) == nil)
+local rep1 = deps.format_report(r1)
+test("report mentions mbimcli --fibocom-set-at-command", rep1:find("mbimcli --fibocom-set-at-command", 1, true) ~= nil)
+
+print("\nTest 2: Missing mbimcli in MBIM mode fails")
+local env2 = make_env({ bins = { mmcli = true, ifstatus = true, logger = true, curl = true } })
+env2.profile = "info"
+env2.transport = "mbim"
+local r2 = deps.check(env2)
+test("ok is false", r2.ok == false)
+test("missing_required includes mbimcli", #r2.missing_required == 1 and r2.missing_required[1].name == "mbimcli")
+local err2 = deps.format_missing_error(r2)
+test("error suggests apk add libmbim", err2:find("apk add libmbim", 1, true) ~= nil)
+test("error suggests opkg install libmbim", err2:find("opkg install libmbim", 1, true) ~= nil)
+
+print("\nTest 3: Old libmbim without --fibocom-set-at-command fails in MBIM mode")
+local env3 = make_env({ fibocom_mbim = false })
+env3.profile = "info"
+env3.transport = "mbim"
+local r3 = deps.check(env3)
+test("ok is false", r3.ok == false)
+test("flags fibocom-set-at-command", #r3.missing_required == 1 and r3.missing_required[1].name == "mbimcli --fibocom-set-at-command")
+
+print("\nTest 4: Serial mode does NOT require mbimcli")
+local env4 = make_env({ bins = {} })
+env4.profile = "info"
+env4.transport = "serial"
+local r4 = deps.check(env4)
+test("serial info ok without mbimcli", r4.ok == true)
+test("mbimcli recorded as optional warning", #r4.missing_optional == 1 and r4.missing_optional[1].name == "mbimcli")
+
+print("\nTest 5: Watchdog profile requires luci.jsonc and netifd (ifstatus/ifdown/ifup)")
+local env5 = make_env({
+    mods = { posix = true },
+    bins = { mbimcli = true },
+})
+env5.profile = "watchdog"
+env5.transport = "mbim"
+local r5 = deps.check(env5)
+test("watchdog fails without luci.jsonc and netifd", r5.ok == false)
+test("4 missing required items (luci.jsonc, ifstatus, ifdown, ifup)", #r5.missing_required == 4)
+local err5 = deps.format_missing_error(r5)
+test("suggests luci-lib-jsonc", err5:find("luci-lib-jsonc", 1, true) ~= nil)
+test("suggests netifd", err5:find("netifd", 1, true) ~= nil)
+
+print("\nTest 6: Missing device node is a warning (not a hard failure)")
+local env6 = make_env({ files = {} })
+env6.profile = "all"
+env6.transport = "mbim"
+env6.device = "/dev/wwan0mbim0"
+local r6 = deps.check(env6)
+test("still ok=true when device absent", r6.ok == true)
+test("device listed in missing_optional", #r6.missing_optional == 1 and r6.missing_optional[1].name == "/dev/wwan0mbim0")
+
+print(string.format("\n=== Results ===\nPassed: %d, Failed: %d", passed, failed))
+os.exit(failed > 0 and 1 or 0)

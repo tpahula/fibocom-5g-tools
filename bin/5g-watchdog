@@ -88,32 +88,35 @@
 
 package.path = "/usr/lib/lua/?.lua;/usr/lib/lua/?/init.lua;" .. package.path
 
-local quectel_uci = require("quectel.uci")
-local utils = require("quectel.utils")
-local Modem = require("quectel.modem")
-local policy = require("quectel.watchdog_policy")
-local bearer = require("quectel.bearer")
+local deps = require("fibocom.deps")
+local fibocom_uci = require("fibocom.uci")
+do
+    local transport = fibocom_uci.get_string("fibocom", "modem", "transport", "mbim")
+    local ok, err = deps.require_for("watchdog", transport)
+    if not ok then
+        io.stderr:write("5g-watchdog: " .. err .. "\n")
+        os.exit(1)
+    end
+end
+
+local fibocom = require("fibocom")
+local utils = require("fibocom.utils")
+local Modem = require("fibocom.modem")
+local policy = require("fibocom.watchdog_policy")
+local bearer = require("fibocom.bearer")
 local jsonc = require("luci.jsonc")
 
-local AT_DEVICE = quectel_uci.get_string("quectel", "modem", "device", "/dev/ttyUSB2")
-local AT_TIMEOUT = 5         -- seconds, AT response timeout
+local MODEM_CFG = fibocom.load_config()
+local AT_DEVICE = MODEM_CFG.device
+local AT_TRANSPORT = MODEM_CFG.transport
+local AT_MBIM_PROXY = MODEM_CFG.mbim_proxy
+local AT_TIMEOUT = MODEM_CFG.timeout or 5  -- seconds, AT response timeout
 
--- The 5g-* helpers and the watchdog all share /dev/ttyUSB2 via
--- /var/lock/quectel-modem.lock, and of all of them the watchdog is the
--- one that must never lose. It spent 2026-08-13 → 09-01 losing: every
--- probe returned "Modem is locked by another process", and the old code
--- published zeroes on probe failure, so the dashboards showed "NR
--- detached" for twenty days while the modem was attached the whole time.
---
--- The wait is now deliberately longer than the hold every quectel tool
--- declares (lock_max_hold_seconds). No holder may keep the port beyond
--- its declared hold, so a waiter prepared to outlast it is guaranteed to
--- get in: at worst it waits for the hold to expire and reclaims. Keep
--- this above lock_max_hold_seconds or the guarantee is gone. The one
--- holder that declares longer, luci-app-modemctl's cell scan (up to
--- ~270s), stops this daemon for the duration.
+-- The 5g-* helpers and the watchdog share the modem lock via
+-- /var/lock/fibocom-modem.lock, and of all of them the watchdog is the
+-- one that must never lose.
 local AT_LOCK_MAX_HOLD_SECONDS =
-    quectel_uci.get_number("quectel", "modem", "lock_max_hold_seconds", 15)
+    fibocom_uci.get_number("fibocom", "modem", "lock_max_hold_seconds", 15)
 local AT_LOCK_WAIT_MS = (AT_LOCK_MAX_HOLD_SECONDS + 5) * 1000
 
 local STATE_PATH = "/var/run/5g-watchdog.state"
@@ -250,7 +253,10 @@ local function probe()
     -- The port is opened lazily by the first send() and held until
     -- close(), so both AT calls still share a single open/close.
     local m = Modem.new(AT_DEVICE, AT_TIMEOUT, AT_LOCK_WAIT_MS, 0,
-                        AT_LOCK_MAX_HOLD_SECONDS)
+                        AT_LOCK_MAX_HOLD_SECONDS, {
+                            transport  = AT_TRANSPORT,
+                            mbim_proxy = AT_MBIM_PROXY,
+                        })
     local sig, sig_err = m:get_signal_status()
     if not sig then
         m:close()
@@ -309,37 +315,36 @@ end
 -- main loop
 -- ---------------------------------------------------------------------
 
-local enabled = quectel_uci.get_bool("quectel", "watchdog", "enabled", true)
+local enabled = fibocom_uci.get_bool("fibocom", "watchdog", "enabled", true)
 if not enabled then
     log("watchdog disabled in UCI; exiting")
     os.exit(0)
 end
 
-local poll_interval       = quectel_uci.get_number("quectel", "watchdog", "poll_interval", 60)
-local degraded_samples    = quectel_uci.get_number("quectel", "watchdog", "degraded_samples", 5)
-RECOVERY_MAX_WAIT         = quectel_uci.get_number("quectel", "watchdog", "recovery_wait_seconds", 180)
-local cooldown_ok         = quectel_uci.get_number("quectel", "watchdog", "cooldown_ok", 300)
-local cooldown_fail       = quectel_uci.get_number("quectel", "watchdog", "cooldown_fail", 300)
-local cooldown_fail_max   = quectel_uci.get_number("quectel", "watchdog", "cooldown_fail_max", 1800)
-local bearer_iface        = quectel_uci.get_string("quectel", "watchdog", "bearer_iface", "wwan")
-local alert_after_failed  = quectel_uci.get_number("quectel", "watchdog", "alert_after_failed", 0)
-local alert_detach_secs   = quectel_uci.get_number("quectel", "watchdog", "alert_detach_seconds", 0)
+local poll_interval       = fibocom_uci.get_number("fibocom", "watchdog", "poll_interval", 60)
+local degraded_samples    = fibocom_uci.get_number("fibocom", "watchdog", "degraded_samples", 5)
+RECOVERY_MAX_WAIT         = fibocom_uci.get_number("fibocom", "watchdog", "recovery_wait_seconds", 180)
+local cooldown_ok         = fibocom_uci.get_number("fibocom", "watchdog", "cooldown_ok", 300)
+local cooldown_fail       = fibocom_uci.get_number("fibocom", "watchdog", "cooldown_fail", 300)
+local cooldown_fail_max   = fibocom_uci.get_number("fibocom", "watchdog", "cooldown_fail_max", 1800)
+local bearer_iface        = fibocom_uci.get_string("fibocom", "watchdog", "bearer_iface", "wwan")
+local alert_after_failed  = fibocom_uci.get_number("fibocom", "watchdog", "alert_after_failed", 0)
+local alert_detach_secs   = fibocom_uci.get_number("fibocom", "watchdog", "alert_detach_seconds", 0)
 -- How long the AT probe must fail continuously before we shout about
 -- it. This is the alarm that was missing on 2026-08-12: the modem's AT
 -- server died and nothing told anyone for 20 days.
-local alert_probe_fail_secs = quectel_uci.get_number("quectel", "watchdog", "alert_probe_fail_seconds", 900)
+local alert_probe_fail_secs = fibocom_uci.get_number("fibocom", "watchdog", "alert_probe_fail_seconds", 900)
 -- Last-resort recovery for a mute AT port. Only a full host reboot has
--- ever cleared this failure mode (USB re-enumeration and a 5G_reset
--- GPIO pulse were both tried and failed on 2026-09-02), so there is no
--- gentler rung on this ladder to try first. 0 disables.
-local at_mute_reboot_secs = quectel_uci.get_number("quectel", "watchdog", "at_mute_reboot_seconds", 1800)
+-- ever cleared this failure mode, so there is no gentler rung on this
+-- ladder to try first. 0 disables.
+local at_mute_reboot_secs = fibocom_uci.get_number("fibocom", "watchdog", "at_mute_reboot_seconds", 1800)
 -- Don't reboot more than once per this window, and never within
 -- boot_grace of coming up — together these stop a modem that is mute
 -- from boot turning the router into a reboot loop.
-local reboot_min_interval = quectel_uci.get_number("quectel", "watchdog", "reboot_min_interval_seconds", 86400)
-local reboot_boot_grace   = quectel_uci.get_number("quectel", "watchdog", "reboot_boot_grace_seconds", 900)
-local tg_token            = quectel_uci.get_string("quectel", "watchdog", "telegram_token", "")
-local tg_chat             = quectel_uci.get_string("quectel", "watchdog", "telegram_chat", "")
+local reboot_min_interval = fibocom_uci.get_number("fibocom", "watchdog", "reboot_min_interval_seconds", 86400)
+local reboot_boot_grace   = fibocom_uci.get_number("fibocom", "watchdog", "reboot_boot_grace_seconds", 900)
+local tg_token            = fibocom_uci.get_string("fibocom", "watchdog", "telegram_token", "")
+local tg_chat             = fibocom_uci.get_string("fibocom", "watchdog", "telegram_chat", "")
 
 -- Telegram is opt-in: empty token OR empty chat = disabled. The alert
 -- thresholds also each independently no-op when set to 0.

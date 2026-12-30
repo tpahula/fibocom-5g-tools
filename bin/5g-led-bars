@@ -8,8 +8,8 @@
 
 package.path = "/usr/lib/lua/?.lua;/usr/lib/lua/?/init.lua;" .. package.path
 
-local quectel = require("quectel")
-local utils = require("quectel.utils")
+local fibocom = require("fibocom")
+local utils = require("fibocom.utils")
 
 local LED_PREFIX = "/sys/class/leds/green:5g:led"
 local LED_COUNT = 4
@@ -95,7 +95,7 @@ local function summarize_status(status)
 end
 
 local function read_rsrp()
-    local m = quectel.create_modem()
+    local m = fibocom.create_modem()
     local ok, status = pcall(function() return m:get_signal_status() end)
     pcall(function() m:close() end)
 
@@ -110,18 +110,20 @@ local function read_rsrp()
     if status.ca and status.ca.pcc and status.ca.pcc.rsrp then
         return status.ca.pcc.rsrp, "LTE PCC"
     end
-    if status.serving and status.serving.rsrp then
-        return status.serving.rsrp, "serving"
+    if status.serving and status.serving.lte and status.serving.lte.rsrp then
+        return status.serving.lte.rsrp, "serving"
+    end
+    if status.serving and status.serving.nr5g and status.serving.nr5g.rsrp then
+        return status.serving.nr5g.rsrp, "serving NR"
     end
     return nil, nil, "no rsrp in modem reply (" .. summarize_status(status) .. ")"
 end
 
-local interval = quectel.uci.get_number("quectel", "led_bars", "interval", 10)
-local device_for_log = quectel.uci.get_string("quectel", "modem", "device",
-                                              "/dev/ttyUSB2")
+local interval = fibocom.uci.get_number("fibocom", "led_bars", "interval", 10)
+local cfg = fibocom.load_config()
 
-log("starting: device=%s interval=%ds thresholds=[%s] dBm",
-    device_for_log, interval, table.concat(THRESHOLDS, ","))
+log("starting: device=%s transport=%s interval=%ds thresholds=[%s] dBm",
+    cfg.device, cfg.transport, interval, table.concat(THRESHOLDS, ","))
 
 set_trigger_none()
 apply_bars(0)

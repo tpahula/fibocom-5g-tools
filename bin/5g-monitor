@@ -1,19 +1,19 @@
 #!/usr/bin/env lua
--- 5g-monitor: Real-time TUI monitor for Quectel modems with audio feedback
+-- 5g-monitor: Real-time TUI monitor for Fibocom FM350-GL modems with audio feedback
 -- Uses simple ANSI escape codes instead of curses for portability
 
 package.path = "/usr/lib/lua/?.lua;/usr/lib/lua/?/init.lua;" .. package.path
 
-local quectel = require("quectel")
-local display = quectel.display
-local thresholds = quectel.thresholds
-local utils = quectel.utils
+local fibocom = require("fibocom")
+local display = fibocom.display
+local thresholds = fibocom.thresholds
+local utils = fibocom.utils
 
 -- Try to load posix modules
 local posix_signal = require("posix.signal")
 
 -- Configuration
-local config = quectel.load_config()
+local config = fibocom.load_config()
 local refresh_interval = config.refresh_interval or 5
 local beeps_enabled = config.beeps_enabled
 if beeps_enabled == nil then beeps_enabled = true end
@@ -154,7 +154,7 @@ end
 setup_signal_handler()
 
 -- Connect to modem
-modem = quectel.create_modem()
+modem = fibocom.create_modem()
 
 print("Starting 5G Monitor... (Ctrl+C to quit)")
 

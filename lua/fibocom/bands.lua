@@ -1,20 +1,18 @@
---- Band locks through ModemManager.
+--- Band locks through ModemManager (with FM350 AT+GTACT encoding helpers).
 --
--- The band lists live in /etc/config/quectel (quectel.modem.lte_bands,
--- nr5g_bands) and reach the modem through `mmcli --set-current-bands`,
--- never through AT. ModemManager writes the same setting AT+QNWPREFCFG
--- does (QMI NAS system selection preference over MBIM, permanent), and
--- luci-app-modemctl drives ModemManager too: with two writers, the last
--- one won and the other's view went stale.
+-- The band lists live in /etc/config/fibocom (fibocom.modem.lte_bands,
+-- nr5g_bands) and reach the modem through `mmcli --set-current-bands`
+-- (preferred in MBIM mode with ModemManager), or through `AT+GTACT` when
+-- using the AT band backend.
 --
 -- mmcli takes the whole list at once, and one NR list for both SA and
 -- NSA. So a plan keeps the 3G bands as they are (we do not manage them),
 -- turns each configured list into its MM names, and fills an absent list
 -- with every band of that RAT the modem supports.
 --
--- Everything here is pure: the caller runs mmcli and passes its lists in.
+-- Everything here is pure: the caller runs mmcli/AT and passes lists in.
 
-local frequency = require("quectel.frequency")
+local frequency = require("fibocom.frequency")
 
 local M = {}
 

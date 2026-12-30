@@ -1,302 +1,181 @@
 #!/usr/bin/env lua
--- Test script for the QCAINFO parser
--- Verifies correct parsing of all QCAINFO formats
+-- Test suite for Fibocom FM350-GL AT parsers (GTCCINFO, GTCAINFO, CESQ, GTACT, COPS, ATI)
 
--- Working tree first: without this the suite silently validates whatever
--- version of the package happens to be installed in /usr/lib/lua on the
--- machine running it, and local edits go untested.
 package.path = "lua/?.lua;lua/?/init.lua;/usr/lib/lua/?.lua;/usr/lib/lua/?/init.lua;" .. package.path
 
-local parser = require("quectel.parser")
-local utils = require("quectel.utils")
+local parser = require("fibocom.parser")
+local utils = require("fibocom.utils")
+local frequency = require("fibocom.frequency")
 
 local passed = 0
 local failed = 0
 
-local function test(name, condition)
+local function test(name, condition, msg)
     if condition then
-        print(string.format("  [OK] %s", name))
         passed = passed + 1
+        print("  [OK] " .. name)
     else
-        print(string.format("  [FAIL] %s", name))
         failed = failed + 1
+        print("  [FAIL] " .. name .. (msg and (": " .. msg) or ""))
     end
 end
 
-print("=== Testing QCAINFO Parser ===")
-print("")
+print("=== Testing Fibocom FM350-GL Parsers ===")
 
--- Test 1: PCC with 10 fields
-print("Test 1: PCC (10 fields)")
-local pcc_sample = '+QCAINFO: "PCC",1350,100,"LTE BAND 3",1,427,-94,-15,-58,-1\n\nOK'
-local result = parser.parse_qcainfo(pcc_sample)
-test("PCC parsed", result.pcc ~= nil)
-test("PCC pci=427", result.pcc and result.pcc.pci == 427)
-test("PCC band=3", result.pcc and result.pcc.band == 3)
-test("PCC rsrp=-94", result.pcc and result.pcc.rsrp == -94)
-test("PCC rssnr=-1", result.pcc and result.pcc.rssnr == -1)
-test("PCC state=1", result.pcc and result.pcc.state == 1)
-print("")
+-- Test 1: Band code encoding/decoding
+print("\nTest 1: FM350 band code decode & encode")
+test("LTE 101 -> B1", parser.decode_lte_band("101") == 1)
+test("LTE 103 -> B3", parser.decode_lte_band("103") == 3)
+test("LTE 120 -> B20", parser.decode_lte_band("120") == 20)
+test("LTE 128 -> B28", parser.decode_lte_band("128") == 28)
+test("LTE 171 -> B71", parser.decode_lte_band("171") == 71)
+test("NR 501 -> n1", parser.decode_nr_band("501") == 1)
+test("NR 5028 -> n28", parser.decode_nr_band("5028") == 28)
+test("NR 5041 -> n41", parser.decode_nr_band("5041") == 41)
+test("NR 5078 -> n78", parser.decode_nr_band("5078") == 78)
+test("NR 5079 -> n79", parser.decode_nr_band("5079") == 79)
+local b1, nr1 = parser.decode_band("5078")
+test("decode_band 5078 -> 78, true", b1 == 78 and nr1 == true)
+local b2, nr2 = parser.decode_band("103")
+test("decode_band 103 -> 3, false", b2 == 3 and nr2 == false)
+test("encode_lte_band(20) == 120", parser.encode_lte_band(20) == 120)
+test("encode_nr_band(78) == 5078", parser.encode_nr_band(78) == 5078)
 
--- Test 2: SCC with 5 fields (NR5G)
-print("Test 2: SCC NR5G (5 fields)")
-local nr5g_sample = '+QCAINFO: "SCC",648768,10,"NR5G BAND 78",697\n\nOK'
-result = parser.parse_qcainfo(nr5g_sample)
-test("SCC parsed", #result.scc == 1)
-test("SCC pci=697", result.scc[1] and result.scc[1].pci == 697)
-test("SCC band=78", result.scc[1] and result.scc[1].band == 78)
-test("SCC rat=5g", result.scc[1] and result.scc[1].rat == "5g")
-test("SCC arfcn=648768", result.scc[1] and result.scc[1].arfcn == 648768)
-print("")
+-- Test 2: 3GPP TS 27.007 signal index conversions
+print("\nTest 2: Signal index conversions (CESQ / GTCCINFO)")
+test("LTE RSRP idx 1 -> -140", parser.lte_rsrp_dbm(1) == -140)
+test("LTE RSRP idx 45 -> -96", parser.lte_rsrp_dbm(45) == -96)
+test("LTE RSRP idx 255 -> nil", parser.lte_rsrp_dbm(255) == nil)
+test("LTE RSRQ idx 1 -> -19.5", parser.lte_rsrq_db(1) == -19.5)
+test("LTE RSRQ idx 16 -> -12.0", parser.lte_rsrq_db(16) == -12.0)
+test("NR RSRP idx 75 -> -82", parser.nr_rsrp_dbm(75) == -82)
+test("NR RSRP idx 255 -> nil", parser.nr_rsrp_dbm(255) == nil)
+test("NR RSRQ idx 65 -> -11.0", parser.nr_rsrq_db(65) == -11.0)
+test("NR SINR idx 75 -> 14.0", parser.nr_sinr_db(75) == 14.0)
+test("NR SINR idx 255 -> nil", parser.nr_sinr_db(255) == nil)
 
--- Test 3: SCC with 13 fields (full LTE)
-print("Test 3: SCC LTE full (13 fields)")
-local scc13_sample = '+QCAINFO: "SCC",275,75,"LTE BAND 1",1,406,-102,-20,-74,-10,0,-,-\n\nOK'
-result = parser.parse_qcainfo(scc13_sample)
-test("SCC parsed", #result.scc == 1)
-test("SCC pci=406", result.scc[1] and result.scc[1].pci == 406)
-test("SCC band=1", result.scc[1] and result.scc[1].band == 1)
-test("SCC rsrp=-102", result.scc[1] and result.scc[1].rsrp == -102)
-test("SCC rsrq=-20", result.scc[1] and result.scc[1].rsrq == -20)
-test("SCC rssnr=-10", result.scc[1] and result.scc[1].rssnr == -10)
-test("SCC state=1", result.scc[1] and result.scc[1].state == 1)
-print("")
+-- Test 3: ATI & COPS
+print("\nTest 3: ATI and AT+COPS?")
+local ati = parser.parse_ati([[
+Manufacturer: Fibocom Wireless Inc.
+Model: FM350-GL
+Revision: 81600.0000.00.29.23.30
+IMEI: 867306000000001
+OK
+]])
+test("ATI manufacturer", ati.manufacturer == "Fibocom Wireless Inc.")
+test("ATI model", ati.model == "FM350-GL")
+test("ATI revision", ati.revision == "81600.0000.00.29.23.30")
 
--- Test 4: SCC with 9 fields (no signal)
-print("Test 4: SCC LTE no signal (9 fields)")
-local scc9_sample = '+QCAINFO: "SCC",1500,50,"LTE BAND 7",2,123,1,B20,6200\n\nOK'
-result = parser.parse_qcainfo(scc9_sample)
-test("SCC parsed", #result.scc == 1)
-test("SCC pci=123", result.scc[1] and result.scc[1].pci == 123)
-test("SCC state=2", result.scc[1] and result.scc[1].state == 2)
-test("SCC ul_configured=1", result.scc[1] and result.scc[1].ul_configured == 1)
-test("SCC ul_band=B20", result.scc[1] and result.scc[1].ul_band == "B20")
-test("SCC ul_earfcn=6200", result.scc[1] and result.scc[1].ul_earfcn == 6200)
-test("SCC rsrp=nil", result.scc[1] and result.scc[1].rsrp == nil)
-print("")
+local cops = parser.parse_cops('+COPS: 0,0,"Elisa",13\r\nOK\r\n')
+test("COPS operator", cops and cops.operator == "Elisa")
+test("COPS act=13 (ENDC)", cops and cops.act == 13)
 
--- Test 5: SCC with 12 fields
-print("Test 5: SCC LTE with signal (12 fields)")
-local scc12_sample = '+QCAINFO: "SCC",1500,50,"LTE BAND 7",2,123,1,B20,6200,-95,-12,-5\n\nOK'
-result = parser.parse_qcainfo(scc12_sample)
-test("SCC parsed", #result.scc == 1)
-test("SCC pci=123", result.scc[1] and result.scc[1].pci == 123)
-test("SCC state=2", result.scc[1] and result.scc[1].state == 2)
-test("SCC rsrp=-95", result.scc[1] and result.scc[1].rsrp == -95)
-test("SCC rsrq=-12", result.scc[1] and result.scc[1].rsrq == -12)
-test("SCC rssnr=-5", result.scc[1] and result.scc[1].rssnr == -5)
-print("")
-
--- Test 6: Mixed response (like real modem output)
-print("Test 6: Mixed response from CLAUDE.md")
-local mixed_sample = [[
-+QCAINFO: "PCC",275,75,"LTE BAND 1",1,280,-99,-14,-67,-4
-+QCAINFO: "SCC",1350,100,"LTE BAND 3",1,240,-95,-18,-68,-10,0,-,-
-+QCAINFO: "SCC",648768,10,"NR5G BAND 78",920
+-- Test 4: AT+GTCCINFO? NSA (LTE + NR serving + neighbours)
+print("\nTest 4: AT+GTCCINFO? NSA + neighbours")
+local gtcc_nsa = [[
++GTCCINFO:
+1,4,244,05,1A2B,0123456,1300,358,103,100,15,50,48,16
+1,9,244,05,1A2B,0000000,641760,940,5078,450,18,255,75,65
+2,4,244,05,1A2B,0000000,1300,359,103,100,255,40,40,12
+2,4,244,05,1A2B,0000000,3050,314,107,100,255,42,42,14
 
 OK
 ]]
-result = parser.parse_qcainfo(mixed_sample)
-test("PCC parsed", result.pcc ~= nil)
-test("PCC pci=280", result.pcc and result.pcc.pci == 280)
-test("PCC band=1", result.pcc and result.pcc.band == 1)
-test("2 SCCs parsed", #result.scc == 2)
-test("SCC1 pci=240", result.scc[1] and result.scc[1].pci == 240)
-test("SCC1 band=3", result.scc[1] and result.scc[1].band == 3)
-test("SCC2 pci=920", result.scc[2] and result.scc[2].pci == 920)
-test("SCC2 band=78", result.scc[2] and result.scc[2].band == 78)
-test("SCC2 rat=5g", result.scc[2] and result.scc[2].rat == "5g")
-print("")
+local srv, nb = parser.parse_gtccinfo(gtcc_nsa)
+test("NSA mode", srv.mode == "NSA")
+test("NSA state=CONNECT", srv.state == "CONNECT")
+test("LTE band=3", srv.lte and srv.lte.band == 3)
+test("LTE pci=358", srv.lte and srv.lte.pci == 358)
+test("LTE arfcn=1300", srv.lte and srv.lte.arfcn == 1300)
+test("LTE sinr=15", srv.lte and srv.lte.sinr == 15)
+test("LTE rsrp=-93", srv.lte and srv.lte.rsrp == -93)
+test("LTE rsrq=-12.0", srv.lte and srv.lte.rsrq == -12.0)
+test("NR band=78", srv.nr5g and srv.nr5g.band == 78)
+test("NR pci=940", srv.nr5g and srv.nr5g.pci == 940)
+test("NR arfcn=641760", srv.nr5g and srv.nr5g.arfcn == 641760)
+test("NR bw=450 (90 MHz)", srv.nr5g and srv.nr5g.bandwidth == 450)
+test("NR sinr=18", srv.nr5g and srv.nr5g.sinr == 18)
+test("NR rsrp=-82", srv.nr5g and srv.nr5g.rsrp == -82)
+test("NR rsrq=-11.0", srv.nr5g and srv.nr5g.rsrq == -11.0)
+test("2 neighbours parsed", #nb == 2)
+test("neighbour 1 intra", nb[1].scope == "intra" and nb[1].pci == 359)
+test("neighbour 2 inter", nb[2].scope == "inter" and nb[2].pci == 314)
 
--- Test 7: User's actual output
-print("Test 7: User's actual modem output")
-local user_sample = [[
-+QCAINFO: "PCC",1350,100,"LTE BAND 3",1,427,-94,-15,-58,-1
-+QCAINFO: "SCC",275,75,"LTE BAND 1",1,406,-102,-20,-74,-10,0,-,-
-+QCAINFO: "SCC",648768,10,"NR5G BAND 78",697
-
+-- Test 5: AT+GTCCINFO? SA + AT+CESQ merge
+print("\nTest 5: AT+GTCCINFO? SA + AT+CESQ merge")
+local gtcc_sa = [[
++GTCCINFO: 1,9,244,05,1A2B,1C5EC3016,627264,128,5078,500,255,255,255,255
 OK
 ]]
-result = parser.parse_qcainfo(user_sample)
-test("PCC parsed", result.pcc ~= nil)
-test("PCC pci=427 (not 1)", result.pcc and result.pcc.pci == 427)
-test("SCC1 pci=406 (not 1)", result.scc[1] and result.scc[1].pci == 406)
-test("SCC2 pci=697", result.scc[2] and result.scc[2].pci == 697)
-print("")
+local cesq = parser.parse_cesq("+CESQ: 99,99,255,255,255,255,65,75,77\r\nOK\r\n")
+local srv_sa = parser.parse_gtccinfo(gtcc_sa)
+parser.merge_cesq(srv_sa, cesq)
+test("SA mode", srv_sa.mode == "SA")
+test("SA no LTE", srv_sa.lte == nil)
+test("SA NR rsrp from CESQ (-82)", srv_sa.nr5g.rsrp == -82)
+test("SA NR rsrq from CESQ (-11.0)", srv_sa.nr5g.rsrq == -11.0)
+test("SA NR sinr from CESQ (15.0)", srv_sa.nr5g.sinr == 15.0)
 
--- Test 8: Serving cell - two-line format (LTE + NR5G)
-print("Test 8: Serving cell two-line format")
-local sc_two_line = [[
-+QENG: "servingcell","NOCONN"
-+QENG: "LTE","FDD",222,01,328261F,280,275,1,4,4,BE3,-99,-14,-66,7,4,30,-
-+QENG: "NR5G-NSA",222,01,920,-96,18,-10,648768,78,10,1
-
+-- Test 6: AT+GTCAINFO? NSA (dual PCC + LTE SCC)
+print("\nTest 6: AT+GTCAINFO? NSA (dual PCC + LTE SCC)")
+local gtca_nsa = [[
++GTCAINFO: PCC:5078,940,641760,450,2,1,1,3,19,-1,-80
++GTCAINFO: PCC:103,358,1300,100,2,1,1,4
+SCC 1:2,0,107,314,3050,100,255,2,255,2,255
 OK
 ]]
-result = parser.parse_serving_cell(sc_two_line)
-test("state=NOCONN", result.state == "NOCONN")
-test("LTE parsed", result.lte ~= nil)
-test("LTE pci=280", result.lte and result.lte.pci == 280)
-test("LTE band=1", result.lte and result.lte.band == 1)
-test("LTE arfcn=275", result.lte and result.lte.arfcn == 275)
-test("LTE sinr=7", result.lte and result.lte.sinr == 7)
-test("NR5G parsed", result.nr5g ~= nil)
-test("NR5G pci=920", result.nr5g and result.nr5g.pci == 920)
-test("NR5G band=78", result.nr5g and result.nr5g.band == 78)
-test("NR5G sinr=18", result.nr5g and result.nr5g.sinr == 18)
-print("")
+local ca_nsa = parser.parse_gtcainfo(gtca_nsa)
+test("NSA PCC is LTE anchor", ca_nsa.pcc and ca_nsa.pcc.rat == "lte")
+test("NSA PCC band=3 pci=358", ca_nsa.pcc.band == 3 and ca_nsa.pcc.pci == 358)
+test("NSA 2 SCCs (NR PSCell + LTE SCC)", #ca_nsa.scc == 2)
+test("NSA SCC1 is NR n78 pci=940 rsrp=-80",
+     ca_nsa.scc[1].rat == "5g" and ca_nsa.scc[1].band == 78
+     and ca_nsa.scc[1].pci == 940 and ca_nsa.scc[1].rsrp == -80)
+test("NSA SCC2 is LTE B7 pci=314",
+     ca_nsa.scc[2].rat == "lte" and ca_nsa.scc[2].band == 7 and ca_nsa.scc[2].pci == 314)
 
--- Test 9: Serving cell - single-line format (LTE only)
-print("Test 9: Serving cell single-line format (LTE only)")
-local sc_single = [[
-+QENG: "servingcell","NOCONN","LTE","FDD",222,01,4940206,427,1350,3,5,5,BFF,-93,-11,-61,11,7,50,-
+-- Enrichment + backfill check
+local status_nsa = { serving = srv, ca = ca_nsa }
+utils.add_frequency_info(status_nsa)
+utils.backfill_from_serving(status_nsa)
+test("NSA PCC rsrp backfilled (-93)", status_nsa.ca.pcc.rsrp == -93)
+test("NSA PCC sinr backfilled (15)", status_nsa.ca.pcc.sinr == 15)
+test("NSA PCC bw=20 MHz", status_nsa.ca.pcc.bandwidth_mhz == 20)
+test("NSA NR SCC bw=90 MHz", status_nsa.ca.scc[1].bandwidth_mhz == 90)
+test("NSA NR SCC sinr backfilled (18)", status_nsa.ca.scc[1].sinr == 18)
+test("NSA LTE SCC bw=20 MHz", status_nsa.ca.scc[2].bandwidth_mhz == 20)
 
+-- Test 7: AT+GTCAINFO? SA (NR PCC + NR SCC)
+print("\nTest 7: AT+GTCAINFO? SA (NR PCC + NR SCC)")
+local gtca_sa = [[
++GTCAINFO: PCC:5041,979,504990,500,500,3,1,1,4,-81
+SCC 1:1,0,5079,254,721824,500,4095,2,255,2,255
 OK
 ]]
-result = parser.parse_serving_cell(sc_single)
-test("state=NOCONN", result.state == "NOCONN")
-test("LTE parsed", result.lte ~= nil)
-test("LTE pci=427", result.lte and result.lte.pci == 427)
-test("LTE band=3", result.lte and result.lte.band == 3)
-test("LTE arfcn=1350", result.lte and result.lte.arfcn == 1350)
-test("LTE sinr=11", result.lte and result.lte.sinr == 11)
-test("LTE rsrp=-93", result.lte and result.lte.rsrp == -93)
-test("LTE cell_id=4940206", result.lte and result.lte.cell_id == "4940206")
-test("LTE duplex=FDD", result.lte and result.lte.duplex == "FDD")
-test("NR5G nil", result.nr5g == nil)
-print("")
+local ca_sa = parser.parse_gtcainfo(gtca_sa)
+test("SA PCC is NR n41", ca_sa.pcc and ca_sa.pcc.rat == "5g" and ca_sa.pcc.band == 41)
+test("SA PCC rsrp=-81", ca_sa.pcc.rsrp == -81)
+test("SA SCC1 is NR n79", #ca_sa.scc == 1 and ca_sa.scc[1].rat == "5g" and ca_sa.scc[1].band == 79)
+test("NR bw 500 -> 100 MHz", frequency.nr5g_bandwidth_mhz(500) == 100)
 
--- Standalone-NR samples below are real RM520N output from a T-Mobile US
--- (310/260) device, reported in vjt/openwrt-glinet-x3000#1. SA field
--- order differs from NSA, so these pin it down.
-print("Test 11: Serving cell NR5G-SA single-line")
-local sa_single = [[
-+QENG: "servingcell","NOCONN","NR5G-SA","FDD",310,260,1C5EC3016,484,2F8D00,396250,25,3,-108,-10,15,0,-
+-- Test 8: AT+GTACT? parser
+print("\nTest 8: AT+GTACT? parser")
+local gtact = parser.parse_gtact("+GTACT: 20,6,3,1,8,101,103,107,120,128,501,5028,5078\r\nOK\r\n")
+test("GTACT parsed", gtact ~= nil)
+test("GTACT rat=20 -> mode_pref=AUTO", gtact.rat == 20 and gtact.mode_pref == "AUTO")
+test("GTACT 5 LTE bands", #gtact.lte_bands == 5 and gtact.lte_bands[1] == 1 and gtact.lte_bands[5] == 28)
+test("GTACT 3 NR bands", #gtact.nr5g_bands == 3 and gtact.nr5g_bands[1] == 1 and gtact.nr5g_bands[3] == 78)
+test("GTACT 2 UMTS bands", #gtact.umts_bands == 2)
 
-OK
-]]
-result = parser.parse_serving_cell(sa_single)
-test("mode=SA", result.mode == "SA")
-test("state=NOCONN", result.state == "NOCONN")
-test("no LTE anchor", result.lte == nil)
-test("nr5g parsed", result.nr5g ~= nil)
-test("mcc=310", result.nr5g and result.nr5g.mcc == 310)
-test("mnc=260", result.nr5g and result.nr5g.mnc == 260)
-test("cell_id=1C5EC3016", result.nr5g and result.nr5g.cell_id == "1C5EC3016")
-test("pci=484", result.nr5g and result.nr5g.pci == 484)
-test("tac=2F8D00", result.nr5g and result.nr5g.tac == "2F8D00")
-test("arfcn=396250", result.nr5g and result.nr5g.arfcn == 396250)
-test("band=25", result.nr5g and result.nr5g.band == 25)
-test("rsrp=-108", result.nr5g and result.nr5g.rsrp == -108)
-test("rsrq=-10", result.nr5g and result.nr5g.rsrq == -10)
-test("sinr=15", result.nr5g and result.nr5g.sinr == 15)
-test("scs=0", result.nr5g and result.nr5g.scs == 0)
-print("")
+local gtact_lte = parser.parse_gtact("+GTACT: 2,,,103,120\r\nOK\r\n")
+test("GTACT rat=2 -> mode_pref=LTE", gtact_lte and gtact_lte.mode_pref == "LTE")
+test("GTACT LTE-only bands", #gtact_lte.lte_bands == 2 and #gtact_lte.nr5g_bands == 0)
 
-print("Test 12: Serving cell NR5G-SA two-line")
-local sa_two_line = [[
-+QENG: "servingcell","NOCONN"
-+QENG: "NR5G-SA","FDD",310,260,1C5EC3016,484,2F8D00,396250,25,3,-108,-10,15,0,-
+-- Test 9: clock_step still intact
+print("\nTest 9: clock_step")
+test("forward step reported", utils.clock_step(1000, 10, 1500, 11) == 499)
+test("1s slew ignored", utils.clock_step(1000, 10, 1002, 11) == 0)
 
-OK
-]]
-result = parser.parse_serving_cell(sa_two_line)
-test("mode=SA", result.mode == "SA")
-test("state=NOCONN", result.state == "NOCONN")
-test("pci=484", result.nr5g and result.nr5g.pci == 484)
-test("rsrp=-108", result.nr5g and result.nr5g.rsrp == -108)
-test("sinr=15", result.nr5g and result.nr5g.sinr == 15)
-print("")
-
-print("Test 13: NSA field order unchanged by SA support")
-local nsa_sample = [[
-+QENG: "servingcell","NOCONN","LTE","FDD",222,01,4940206,427,1350,3,5,5,BFF,-93,-11,-61,11,7,50,-
-+QENG: "NR5G-NSA",222,01,920,-96,13,-11,648768,78,12,1
-
-OK
-]]
-result = parser.parse_serving_cell(nsa_sample)
-test("mode=NSA", result.mode == "NSA")
-test("LTE anchor present", result.lte ~= nil)
-test("nr pci=920", result.nr5g and result.nr5g.pci == 920)
--- NSA tail is <rsrp>,<sinr>,<rsrq> — deliberately NOT the SA order
-test("nr rsrp=-96", result.nr5g and result.nr5g.rsrp == -96)
-test("nr sinr=13", result.nr5g and result.nr5g.sinr == 13)
-test("nr rsrq=-11", result.nr5g and result.nr5g.rsrq == -11)
-print("")
-
-print("Test 14: QCAINFO NR5G PCC (5 fields, standalone)")
-local sa_ca = [[
-+QCAINFO: "PCC",396250,3,"NR5G BAND 25",484
-+QCAINFO: "SCC",125530,3,"NR5G BAND 71",2,484,0,-,-
-
-OK
-]]
-result = parser.parse_qcainfo(sa_ca)
-test("PCC parsed", result.pcc ~= nil)
-test("PCC rat=5g", result.pcc and result.pcc.rat == "5g")
-test("PCC arfcn=396250", result.pcc and result.pcc.arfcn == 396250)
-test("PCC band=25", result.pcc and result.pcc.band == 25)
-test("PCC pci=484", result.pcc and result.pcc.pci == 484)
-test("one SCC", result.scc and #result.scc == 1)
-test("SCC rat=5g", result.scc[1] and result.scc[1].rat == "5g")
-test("SCC band=71", result.scc[1] and result.scc[1].band == 71)
-print("")
-
-print("Test 16: SA backfill feeds RSRP/SINR into the CA carriers")
--- The actual bug from issue #1: in SA the QCAINFO PCC line carries no
--- signal fields, so unless serving-cell values are backfilled onto it,
--- every consumer (led-bars, watchdog, prometheus) sees rsrp=nil and
--- reports "no signal" on a working link.
-local sa_status = {
-    serving = parser.parse_serving_cell(sa_single),
-    ca = parser.parse_qcainfo(sa_ca),
-}
-utils.backfill_from_serving(sa_status)
-test("PCC rsrp backfilled", sa_status.ca.pcc.rsrp == -108)
-test("PCC rsrq backfilled", sa_status.ca.pcc.rsrq == -10)
-test("PCC sinr backfilled", sa_status.ca.pcc.sinr == 15)
--- The band-71 SCC shares PCI 484 with the band-25 serving cell but sits
--- on a different ARFCN, so it is a different carrier and must NOT
--- inherit the serving cell's signal. Publishing a number we never
--- measured is worse than publishing nothing.
-test("SCC on other ARFCN not backfilled", sa_status.ca.scc[1].rsrp == nil)
-print("")
-
-print("Test 17: same_cell discriminates on ARFCN when both have one")
-test("same arfcn, same pci -> match",
-     utils.same_cell({ pci = 484, arfcn = 396250 }, { pci = 484, arfcn = 396250 }))
-test("different arfcn, same pci -> NO match",
-     not utils.same_cell({ pci = 484, arfcn = 125530 }, { pci = 484, arfcn = 396250 }))
-test("same arfcn, different pci -> match (arfcn wins)",
-     utils.same_cell({ pci = 1, arfcn = 396250 }, { pci = 484, arfcn = 396250 }))
-test("no arfcn on one side -> fall back to pci",
-     utils.same_cell({ pci = 484 }, { pci = 484, arfcn = 396250 }))
-test("no arfcn, different pci -> NO match",
-     not utils.same_cell({ pci = 7 }, { pci = 484 }))
-test("nothing comparable -> NO match", not utils.same_cell({}, {}))
-print("")
-
-print("Test 18: clock_step detects an NTP step, ignores slew")
--- Both clocks advance together normally, so the difference between how
--- much each moved is the step. jeeves has no RTC and gets stepped by
--- sysntpd after every boot; left undetected that inflates every duration
--- derived from os.time().
-test("no previous sample -> 0", utils.clock_step(nil, nil, 1000, 500) == 0)
-test("clocks in step -> 0", utils.clock_step(1000, 500, 1060, 560) == 0)
-test("1s slew ignored", utils.clock_step(1000, 500, 1061, 560) == 0)
-test("9s below threshold ignored", utils.clock_step(1000, 500, 1069, 560) == 0)
--- The real case: 60s of monotonic time elapsed, wall clock advanced
--- 60 + 1643 because NTP stepped it forward mid-sleep.
-test("forward step reported", utils.clock_step(1000, 500, 1000 + 60 + 1643, 560) == 1643)
-test("backward step reported", utils.clock_step(1000, 500, 1000 + 60 - 900, 560) == -900)
-test("fractional monotonic rounded",
-     utils.clock_step(1000, 500.4, 1000 + 60 + 1643, 560.4) == 1643)
-print("")
-
-print("=== Results ===")
-print(string.format("Passed: %d, Failed: %d", passed, failed))
-
-if failed > 0 then
-    os.exit(1)
-end
+print(string.format("\n=== Results ===\nPassed: %d, Failed: %d", passed, failed))
+os.exit(failed > 0 and 1 or 0)

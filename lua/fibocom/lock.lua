@@ -45,11 +45,11 @@
 -- this router takes at every boot for want of an RTC.
 
 local posix = require("posix")
-local utils = require("quectel.utils")
+local utils = require("fibocom.utils")
 
 local M = {}
 
-M.DEFAULT_PATH = "/var/lock/quectel-modem.lock"
+M.DEFAULT_PATH = "/var/lock/fibocom-modem.lock"
 M.DEFAULT_WAIT_MS = 2000
 M.POLL_MS = 50
 
